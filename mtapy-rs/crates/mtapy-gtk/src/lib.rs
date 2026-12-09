@@ -1,0 +1,836 @@
+//! mtapy-gtk：MTA 互传 GTK4 前端（接收通知 + 托盘 + 发送面板）。
+
+pub mod config;
+pub mod gnome_rfkill;
+pub mod notify;
+pub mod send_panel;
+pub mod settings;
+pub mod tray;
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use adw::prelude::*;
+use gtk::gio;
+use gtk::glib::{self, VariantTy};
+use mtapy_io::events::SessionEvent;
+use mtapy_receiver::{service, Command, Config as ServiceConfig, Event};
+use send_panel::{SendIntent, SendPanel};
+
+use tray::{TrayState, UiCommand};
+
+pub const APP_ID: &str = "io.github.mtalinux.MtaLinux";
+pub const APP_NAME: &str = "MTA 互传";
+
+pub fn run() -> glib::ExitCode {
+    init_tracing();
+
+    // 默认静默启动：接收服务在托盘/后台运行，不弹设置窗口。
+    // --settings  显式打开设置；--hidden 保留兼容（等同默认行为）。
+    let show_settings = std::env::args().any(|a| a == "--settings");
+    // HANDLES_OPEN：文件管理器右键「用 MTA 发送」传 %F 文件时，
+    // GApplication 通过 open 信号把 GFile 列表送进来，而不是 activate。
+    let app = gtk::Application::new(
+        Some(APP_ID),
+        gio::ApplicationFlags::HANDLES_OPEN,
+    );
+    glib::set_application_name(APP_NAME);
+    app.add_main_option(
+        "hidden",
+        0u8.into(),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::None,
+        "静默运行（默认行为，保留兼容）",
+        None,
+    );
+    app.add_main_option(
+        "settings",
+        0u8.into(),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::None,
+        "启动时打开设置窗口",
+        None,
+    );
+
+    let ui = Rc::new(Ui::new(app.clone()));
+
+    {
+        // GApplication 关闭时兜底：标记退出并清掉错误通知，
+        // 避免关机瞬间已发出的通知留在通知中心。
+        let ui = ui.clone();
+        app.connect_shutdown(move |_| {
+            ui.quitting.set(true);
+            notify::withdraw_all(&ui.app);
+        });
+    }
+    {
+        let ui = ui.clone();
+        app.connect_startup(move |_| ui.start());
+    }
+    {
+        let ui = ui.clone();
+        app.connect_activate(move |_| {
+            // 默认静默：点图标也只维持托盘/接收服务，不弹设置窗口。
+            // 需要设置时走托盘「设置…」或 app.settings 动作，或 --settings 启动。
+            if show_settings {
+                settings::present(&ui);
+            }
+        });
+    }
+    {
+        // 文件管理器选中文件 → 右键「用 MTA 发送」→ 这里收到文件列表。
+        let ui = ui.clone();
+        app.connect_open(move |_, files, _| {
+            tracing::info!("[OPEN] 收到 {} 个文件参数", files.len());
+            let paths: Vec<std::path::PathBuf> = files.iter().filter_map(|f| f.path()).collect();
+            if paths.is_empty() {
+                return;
+            }
+            send_panel::present(&ui, paths);
+        });
+    }
+
+    app.run()
+}
+
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    // 同时把日志写到 ~/mta-linux.log（截断），方便真机采集后回传分析。
+    let log_path = std::env::var("MTA_LOG_FILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::env::var("HOME")
+                .map(|h| std::path::PathBuf::from(h).join("mta-linux.log"))
+                .unwrap_or_else(|_| std::path::PathBuf::from("mta-linux.log"))
+        });
+    let file = std::sync::Arc::new(std::sync::Mutex::new(std::fs::File::create(&log_path).ok()));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .with_ansi(false)
+        .with_writer(move || TeeWriter {
+            file: file.clone(),
+        })
+        .try_init();
+    tracing::info!("日志写入 {}", log_path.display());
+}
+
+/// MakeWriter 返回的 Writer：同时写文件和 stderr（拥有 Arc，无借用生命周期）。
+struct TeeWriter {
+    file: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
+}
+impl std::io::Write for TeeWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(f) = self.file.lock().unwrap().as_mut() {
+            let _ = std::io::Write::write_all(f, buf);
+        }
+        let mut e = std::io::stderr();
+        std::io::Write::write_all(&mut e, buf)?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(f) = self.file.lock().unwrap().as_mut() {
+            let _ = std::io::Write::flush(f);
+        }
+        std::io::Write::flush(&mut std::io::stderr())
+    }
+}
+
+
+pub struct Ui {
+    pub app: gtk::Application,
+    pub config: RefCell<config::Config>,
+    pub cmd_tx: async_channel::Sender<Command>,
+    pub events_rx: async_channel::Receiver<Event>,
+    pub tray_tx: async_channel::Sender<TrayState>,
+    pub tray_state: RefCell<TrayState>,
+    pub ui_rx: async_channel::Receiver<UiCommand>,
+    #[allow(deprecated)]
+    pub window: RefCell<Option<adw::ApplicationWindow>>,
+    pub send_panel: RefCell<Option<SendPanel>>,
+    pub send_tx: async_channel::Sender<SendIntent>,
+    pub send_status_rx: async_channel::Receiver<String>,
+    pub downloading: Cell<bool>,
+    pub last_ble: Cell<Option<u16>>,
+    pub last_notify: RefCell<HashMap<String, Instant>>,
+    pub texts: RefCell<HashMap<String, String>>,
+    pub quitting: Cell<bool>,
+    pub service_alive: Cell<bool>,
+    /// 适配器是否上电。关蓝牙后要忽略心跳的 `Ble`，否则 30 s 后又被刷回绿色。
+    pub bt_on: Cell<bool>,
+    unblocking: Cell<bool>,
+    /// 广播注册失败通知的节流时间，避免 3s 重试刷屏。
+    adv_notify_at: Cell<Option<Instant>>,
+    system_bus: RefCell<Option<gio::DBusConnection>>,
+    shutdown_sub: RefCell<Option<gio::SignalSubscription>>,
+    hold_guard: RefCell<Option<gio::ApplicationHoldGuard>>,
+    events_tx: async_channel::Sender<Event>,
+    cmd_rx: RefCell<Option<async_channel::Receiver<Command>>>,
+}
+
+impl Ui {
+    fn new(app: gtk::Application) -> Self {
+        let cfg = config::load();
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (ui_tx, ui_rx) = async_channel::unbounded();
+        let (send_tx, send_rx) = async_channel::unbounded::<SendIntent>();
+        let (send_status_tx, send_status_rx) = async_channel::unbounded::<String>();
+        let tray_tx = tray::spawn(ui_tx);
+        // 发送任务：SendIntent → mtapy-sender 服务 → 通知进度/结果。
+        {
+            let app = app.downgrade();
+            let status_tx = send_status_tx.clone();
+            glib::spawn_future_local(async move {
+                while let Ok(intent) = send_rx.recv().await {
+                    let Some(app) = app.upgrade() else { break };
+                    tracing::info!(
+                        "[SEND] 开始发送: {} -> {} ({} 个文件)",
+                        intent.device.name,
+                        intent.device.address,
+                        intent.files.len()
+                    );
+                    let (ev_tx, ev_rx) = async_channel::unbounded::<mtapy_sender::Event>();
+                    mtapy_sender::service::spawn(
+                        mtapy_sender::SendJob {
+                            device: intent.device.clone(),
+                            files: intent.files.clone(),
+                            sender_name: intent.sender_name.clone(),
+                        },
+                        ev_tx,
+                    );
+                    notify::send_started(&app, &intent.device.name, intent.files.len());
+                    let ui_app = app.clone();
+                    let device_name = intent.device.name.clone();
+                    let status_tx = status_tx.clone();
+                    glib::spawn_future_local(async move {
+                        let mut last_pct = 0u8;
+                        while let Ok(ev) = ev_rx.recv().await {
+                            match ev {
+                                mtapy_sender::Event::Preparing { device } => {
+                                    // 明确标注：本机用的是普通 AP 近似 P2P GO，不是真实 P2P。
+                                    let _ = status_tx.try_send(format!(
+                                        "正在用「普通 AP 近似 P2P GO」创建热点，等待 {device} 加入…\n\
+                                         （非真实 Wi-Fi Direct，手机端可能拒绝连接）"
+                                    ));
+                                }
+                                mtapy_sender::Event::WaitingReceiver { port, ip, ssid, psk } => {
+                                    let _ = status_tx.try_send(format!(
+                                        "凭据已写入：WiFi {ssid} 密码 {psk}，等待手机连接 {ip}:{port}…\n\n\
+                                         ⚠ 当前为普通 AP 近似 P2P GO（非真实 Wi-Fi Direct）。\
+                                         若手机提示无法加入热点或不发起传输，属该方案已知限制。"
+                                    ));
+                                }
+                                mtapy_sender::Event::RequestSent => {
+                                    let _ = status_tx.try_send("已发送传输请求，等待手机下载…".into());
+                                }
+                                mtapy_sender::Event::Progress { transferred, total } => {
+                                    let pct = if total > 0 {
+                                        (transferred.saturating_mul(100) / total).min(100) as u8
+                                    } else { 0 };
+                                    if pct >= last_pct + 10 || transferred == total {
+                                        last_pct = pct;
+                                        let _ = status_tx.try_send(format!("发送中 {pct}%"));
+                                        notify::send_progress(&ui_app, &device_name, pct, transferred, total);
+                                    }
+                                }
+                                mtapy_sender::Event::Completed => {
+                                    let _ = status_tx.try_send("✓ 发送完成，对端已确认".into());
+                                    notify::send_completed(&ui_app, &device_name);
+                                }
+                                mtapy_sender::Event::Rejected { reason } => {
+                                    let _ = status_tx.try_send(format!("✗ 对端拒绝: {reason}"));
+                                    notify::send_failed(&ui_app, &format!("对端拒绝: {reason}"));
+                                }
+                                mtapy_sender::Event::Failed { reason } => {
+                                    let _ = status_tx.try_send(format!("✗ 发送失败: {reason}"));
+                                    notify::send_failed(&ui_app, &reason);
+                                }
+                                mtapy_sender::Event::Finished => {}
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        Self {
+            app,
+            config: RefCell::new(cfg),
+            cmd_tx,
+            events_rx,
+            tray_tx,
+            tray_state: RefCell::new(TrayState::default()),
+            ui_rx,
+            window: RefCell::new(None),
+            send_panel: RefCell::new(None),
+            send_tx,
+            send_status_rx,
+            downloading: Cell::new(false),
+            last_ble: Cell::new(None),
+            last_notify: RefCell::new(HashMap::new()),
+            texts: RefCell::new(HashMap::new()),
+            quitting: Cell::new(false),
+            service_alive: Cell::new(false),
+            bt_on: Cell::new(true),
+            unblocking: Cell::new(false),
+            adv_notify_at: Cell::new(None),
+            system_bus: RefCell::new(None),
+            shutdown_sub: RefCell::new(None),
+            hold_guard: RefCell::new(None),
+            events_tx,
+            cmd_rx: RefCell::new(Some(cmd_rx)),
+        }
+    }
+
+    fn start(self: &Rc<Self>) {
+        *self.hold_guard.borrow_mut() = Some(self.app.hold());
+        gtk::Window::set_default_icon_name(APP_ID);
+        config::ensure_download_dir(&self.config.borrow());
+        self.register_actions();
+        self.push_tray(TrayState {
+            headline: "正在启动…".into(),
+            detail: "初始化蓝牙广播".into(),
+            attention: false,
+        });
+        self.spawn_service();
+        self.spawn_event_loops();
+        self.watch_system_shutdown();
+    }
+
+    /// 系统关机/重启时 logind 会先发 PrepareForShutdown。
+    /// 必须主动走正常退出流程，否则 bluetoothd 先停，后台线程会报
+    /// 「广播重注册失败 / D-Bus is shutting down」并弹启动失败通知。
+    fn watch_system_shutdown(self: &Rc<Self>) {
+        let conn = match gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("连接系统 D-Bus 失败，无法监听关机: {e}");
+                return;
+            }
+        };
+        let ui = self.clone();
+        let sub = conn.subscribe_to_signal(
+            Some("org.freedesktop.login1"),
+            Some("org.freedesktop.login1.Manager"),
+            Some("PrepareForShutdown"),
+            Some("/org/freedesktop/login1"),
+            None,
+            gio::DBusSignalFlags::NONE,
+            move |sig| {
+                let shutting_down = sig
+                    .parameters
+                    .child_value(0)
+                    .get::<bool>()
+                    .unwrap_or(false);
+                if shutting_down {
+                    tracing::info!("检测到系统关机/重启，主动退出接收服务");
+                    ui.quit();
+                }
+            },
+        );
+        *self.system_bus.borrow_mut() = Some(conn);
+        *self.shutdown_sub.borrow_mut() = Some(sub);
+    }
+
+    fn spawn_service(self: &Rc<Self>) {
+        let cfg = self.config.borrow().clone();
+        // 把设置里的品牌位传给广播层：主广播 ServiceData UUID 低字节 = adv_brand（默认 0 未知）。
+        std::env::set_var("MTA_ADV_BRAND", cfg.adv_brand.to_string());
+        tracing::info!(
+            "[ADV] 本机声明品牌 = 0x{:02x}（{}）",
+            cfg.adv_brand,
+            mtapy_core::brand::brand_name(cfg.adv_brand)
+        );
+        let cmd_rx = self
+            .cmd_rx
+            .borrow_mut()
+            .take()
+            .expect("服务只能启动一次");
+        self.service_alive.set(true);
+        service::spawn(
+            ServiceConfig {
+                download_dir: cfg.download_dir(),
+                auto_accept: cfg.auto_accept,
+                device_name: self.device_display_name(),
+            },
+            self.events_tx.clone(),
+            cmd_rx,
+        );
+    }
+
+    fn register_actions(self: &Rc<Self>) {
+        let app = self.app.clone();
+
+        {
+            let ui = self.clone();
+            add_string_action(&app, "accept-transfer", move |task_id| {
+                let _ = ui.cmd_tx.try_send(Command::Decide {
+                    task_id: task_id.to_string(),
+                    accept: true,
+                });
+            });
+        }
+        {
+            let ui = self.clone();
+            add_string_action(&app, "reject-transfer", move |task_id| {
+                let _ = ui.cmd_tx.try_send(Command::Decide {
+                    task_id: task_id.to_string(),
+                    accept: false,
+                });
+                notify::withdraw(&ui.app, task_id);
+            });
+        }
+        {
+            let ui = self.clone();
+            let action = gio::SimpleAction::new("unblock-bluetooth", None);
+            action.connect_activate(move |_, _| ui.request_unblock());
+            app.add_action(&action);
+        }
+        {
+            let ui = self.clone();
+            let action = gio::SimpleAction::new("open-folder", None);
+            action.connect_activate(move |_, _| ui.open_download_dir());
+            app.add_action(&action);
+        }
+        {
+            let ui = self.clone();
+            let action = gio::SimpleAction::new("send-files", None);
+            action.connect_activate(move |_, _| {
+                // 备用入口：没有文件管理器传参时，弹文件选择框。
+                let dialog = gtk::FileDialog::new();
+                dialog.set_title("选择要发送的文件");
+                let ui = ui.clone();
+                dialog.open_multiple(
+                    None::<&gtk::Window>,
+                    None::<&gio::Cancellable>,
+                    move |res| {
+                        let Ok(files) = res else { return };
+                        let paths: Vec<std::path::PathBuf> = files
+                            .iter::<gio::File>()
+                            .filter_map(|f| f.ok()?.path())
+                            .collect();
+                        if !paths.is_empty() {
+                            send_panel::present(&ui, paths);
+                        }
+                    },
+                );
+            });
+            app.add_action(&action);
+        }
+        {
+            let ui = self.clone();
+            let action = gio::SimpleAction::new("settings", None);
+            action.connect_activate(move |_, _| settings::present(&ui));
+            app.add_action(&action);
+        }
+        {
+            let ui = self.clone();
+            let action = gio::SimpleAction::new("quit", None);
+            action.connect_activate(move |_, _| ui.quit());
+            app.add_action(&action);
+        }
+        {
+            let ui = self.clone();
+            add_string_action(&app, "copy-text", move |task_id| {
+                let text = ui.texts.borrow().get(task_id).cloned();
+                if let (Some(text), Some(display)) =
+                    (text, gtk::gdk::Display::default())
+                {
+                    display.clipboard().set_text(&text);
+                }
+            });
+        }
+    }
+
+    fn spawn_event_loops(self: &Rc<Self>) {
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            loop {
+                match ui.events_rx.recv().await {
+                    Ok(ev) => ui.on_event(ev),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            while let Ok(cmd) = ui.ui_rx.recv().await {
+                match cmd {
+                    UiCommand::OpenFolder => ui.open_download_dir(),
+                    UiCommand::Settings => settings::present(&ui),
+                    UiCommand::UnblockBluetooth => ui.request_unblock(),
+                    UiCommand::Quit => ui.quit(),
+                }
+            }
+        });
+    }
+
+    fn on_event(self: &Rc<Self>, ev: Event) {
+        match ev {
+            Event::Started { device_name, .. } => {
+                self.service_alive.set(true);
+                self.bt_on.set(true);
+                notify::bluetooth_unblocked(&self.app);
+                self.last_ble.set(Some(1));
+                notify::ble_restored(&self.app);
+                notify::adv_restored(&self.app);
+                self.adv_notify_at.set(None);
+                self.push_tray(TrayState {
+                    headline: "等待手机发送".into(),
+                    detail: format!("蓝牙广播中 · {device_name}"),
+                    attention: false,
+                });
+            }
+            Event::DeviceName { name } => {
+                if !self.downloading.get() {
+                    self.push_tray(TrayState {
+                        headline: "等待手机发送".into(),
+                        detail: format!("蓝牙广播中 · {name}"),
+                        attention: false,
+                    });
+                }
+            }
+            Event::WaitingBluetooth { blocked } => {
+                self.service_alive.set(true);
+                self.bt_on.set(false);
+                if blocked {
+                    notify::bluetooth_blocked(&self.app);
+                }
+                self.push_tray(TrayState {
+                    headline: if blocked {
+                        "蓝牙被软阻塞".into()
+                    } else {
+                        "等待蓝牙开启".into()
+                    },
+                    detail: if blocked {
+                        "GNOME 快捷设置里把蓝牙关再开，或 sudo rfkill unblock bluetooth".into()
+                    } else {
+                        "打开蓝牙后会自动开始广播".into()
+                    },
+                    attention: true,
+                });
+            }
+            Event::Power { on, blocked } => {
+                self.bt_on.set(on);
+                if on {
+                    notify::bluetooth_unblocked(&self.app);
+                    if !self.downloading.get() {
+                        self.push_tray(TrayState {
+                            headline: "等待手机发送".into(),
+                            detail: format!(
+                                "蓝牙广播中 · 保存到 {}",
+                                self.config.borrow().download_dir
+                            ),
+                            attention: false,
+                        });
+                    }
+                } else {
+                    if blocked {
+                        notify::bluetooth_blocked(&self.app);
+                    }
+                    self.push_tray(TrayState {
+                        headline: if blocked {
+                            "蓝牙被软阻塞".into()
+                        } else {
+                            "等待蓝牙开启".into()
+                        },
+                        detail: if blocked {
+                            "GNOME 快捷设置里把蓝牙关再开，或 sudo rfkill unblock bluetooth".into()
+                        } else {
+                            "打开蓝牙后会自动开始广播".into()
+                        },
+                        attention: true,
+                    });
+                }
+            }
+            Event::Ble { instances } => {
+                // 关蓝牙时 BlueZ 不会注销广播客户端，ActiveInstances 仍是 1；
+                // 心跳会一直报「正常」，这里必须忽略，否则红色状态会被刷回绿色。
+                if !self.bt_on.get() {
+                    return;
+                }
+                let prev = self.last_ble.replace(instances);
+                match instances {
+                    Some(0) => {
+                        self.push_tray(TrayState {
+                            headline: "蓝牙广播丢失".into(),
+                            detail: "手机搜不到本机；请重启应用或蓝牙服务".into(),
+                            attention: true,
+                        });
+                        if prev != Some(0) {
+                            notify::ble_lost(&self.app);
+                        }
+                    }
+                    Some(n) if n > 1 => {
+                        self.push_tray(TrayState {
+                            headline: format!("广播实例 {n}（泄漏）"),
+                            detail: "若手机搜不到，sudo systemctl restart bluetooth".into(),
+                            attention: true,
+                        });
+                    }
+                    Some(_) => {
+                        notify::ble_restored(&self.app);
+                        if !self.downloading.get() {
+                            self.push_tray(TrayState {
+                                headline: "等待手机发送".into(),
+                                detail: format!("蓝牙广播中 · 保存到 {}", self.config.borrow().download_dir),
+                                attention: false,
+                            });
+                        }
+                    }
+                    None => {
+                        self.push_tray(TrayState {
+                            headline: "读不到广播状态".into(),
+                            detail: "BlueZ 心跳无响应".into(),
+                            attention: true,
+                        });
+                    }
+                }
+            }
+            Event::AdvRetrying { message } => {
+                if self.quitting.get() {
+                    return;
+                }
+                self.service_alive.set(true);
+                self.bt_on.set(true);
+                // 服务每 3s 重试，通知最多每分钟一次；托盘一直保持提示。
+                let now = Instant::now();
+                let notify_now = self
+                    .adv_notify_at
+                    .get()
+                    .map(|t| now.duration_since(t) >= Duration::from_secs(60))
+                    .unwrap_or(true);
+                if notify_now {
+                    self.adv_notify_at.set(Some(now));
+                    notify::adv_retry(&self.app);
+                }
+                self.push_tray(TrayState {
+                    headline: "蓝牙广播未启动".into(),
+                    detail: "请手动关闭再打开蓝牙；程序会自动重试".into(),
+                    attention: true,
+                });
+                tracing::warn!("[ADV] {message}");
+            }
+            Event::Session(se) => self.on_session(se),
+            Event::Error { message } => {
+                // 关机/退出过程中 bluetoothd 先停，错误是预期的，不通知用户。
+                if self.quitting.get() {
+                    tracing::info!("退出中忽略服务错误: {message}");
+                    return;
+                }
+                self.service_alive.set(false);
+                self.downloading.set(false);
+                notify::startup_error(&self.app, &message);
+                self.push_tray(TrayState {
+                    headline: "接收服务未运行".into(),
+                    detail: message,
+                    attention: true,
+                });
+            }
+            Event::Stopped => {
+                self.service_alive.set(false);
+                if self.quitting.get() {
+                    self.app.quit();
+                } else {
+                    self.push_tray(TrayState {
+                        headline: "接收服务已停止".into(),
+                        detail: "退出后重新打开应用".into(),
+                        attention: true,
+                    });
+                }
+            }
+        }
+    }
+
+    fn on_session(self: &Rc<Self>, se: SessionEvent) {
+        match se {
+            SessionEvent::Request {
+                task_id,
+                files,
+                total_size,
+            } => {
+                self.downloading.set(true);
+                self.last_notify.borrow_mut().remove(&task_id);
+                let auto = self.config.borrow().auto_accept;
+                notify::request(&self.app, &task_id, &files, total_size, auto);
+                self.push_tray(TrayState {
+                    headline: if auto {
+                        "正在接收…".into()
+                    } else {
+                        "等待接收确认".into()
+                    },
+                    detail: format!(
+                        "{} · {}",
+                        files
+                            .first()
+                            .map(|f| f.name.clone())
+                            .unwrap_or_else(|| "文件".into()),
+                        notify::human_size(total_size)
+                    ),
+                    attention: false,
+                });
+            }
+            SessionEvent::Progress {
+                task_id,
+                transferred,
+                total,
+            } => {
+                let pct = if total > 0 {
+                    (transferred.saturating_mul(100) / total).min(100)
+                } else {
+                    0
+                };
+                self.push_tray(TrayState {
+                    headline: if total > 0 {
+                        format!("接收中 {pct}%")
+                    } else {
+                        "接收中…".to_string()
+                    },
+                    detail: format!(
+                        "{} / {}",
+                        notify::human_size(transferred),
+                        if total > 0 {
+                            notify::human_size(total)
+                        } else {
+                            "?".into()
+                        }
+                    ),
+                    attention: false,
+                });
+                if self.should_notify(&task_id, transferred == total) {
+                    notify::progress(&self.app, &task_id, transferred, total);
+                }
+            }
+            SessionEvent::Saved { task_id, files } => {
+                self.downloading.set(false);
+                let dir = self.config.borrow().download_dir();
+                notify::saved(&self.app, &task_id, &files, &dir);
+                self.push_tray(TrayState {
+                    headline: "接收完成".into(),
+                    detail: format!("{} 个文件已保存", files.len()),
+                    attention: false,
+                });
+            }
+            SessionEvent::Failed { task_id, reason } => {
+                self.downloading.set(false);
+                notify::failed(&self.app, &task_id, &reason);
+                self.push_tray(TrayState {
+                    headline: "接收失败".into(),
+                    detail: reason,
+                    attention: true,
+                });
+            }
+            SessionEvent::Rejected { task_id } => {
+                self.downloading.set(false);
+                notify::withdraw(&self.app, &task_id);
+                self.push_tray(TrayState {
+                    headline: "已拒绝".into(),
+                    detail: "等待手机发送".into(),
+                    attention: false,
+                });
+            }
+            SessionEvent::Text { task_id, text } => {
+                self.texts
+                    .borrow_mut()
+                    .insert(task_id.clone(), text.clone());
+                notify::text(&self.app, &task_id, &text);
+            }
+        }
+    }
+
+    fn should_notify(&self, task_id: &str, force: bool) -> bool {
+        if force {
+            return true;
+        }
+        let now = Instant::now();
+        let mut map = self.last_notify.borrow_mut();
+        match map.get(task_id) {
+            Some(t) if now.duration_since(*t) < Duration::from_millis(800) => false,
+            _ => {
+                map.insert(task_id.to_string(), now);
+                true
+            }
+        }
+    }
+
+    fn push_tray(&self, st: TrayState) {
+        *self.tray_state.borrow_mut() = st.clone();
+        let _ = self.tray_tx.try_send(st);
+    }
+
+    fn request_unblock(self: &Rc<Self>) {
+        if self.unblocking.replace(true) {
+            return;
+        }
+        let (tx, rx) = async_channel::unbounded::<Result<(), String>>();
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(gnome_rfkill::unblock_bluetooth());
+        });
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            if let Ok(res) = rx.recv().await {
+                ui.unblocking.set(false);
+                match res {
+                    Ok(()) => {
+                        tracing::info!("已解除蓝牙软阻塞，等待服务恢复");
+                        notify::bluetooth_unblocked(&ui.app);
+                    }
+                    Err(e) => {
+                        tracing::warn!("解除蓝牙软阻塞失败: {e}");
+                        notify::unblock_failed(&ui.app, &e);
+                    }
+                }
+            }
+        });
+    }
+
+    /// 发送时显示的本机名称：设置里的自定义值优先，空则用系统设备名。
+    pub fn device_display_name(&self) -> String {
+        let custom = self.config.borrow().device_name.trim().to_string();
+        if custom.is_empty() {
+            mtapy_core::system_device_name()
+        } else {
+            custom
+        }
+    }
+
+    pub fn open_download_dir(&self) {
+        let dir = self.config.borrow().download_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Err(e) = std::process::Command::new("xdg-open").arg(&dir).spawn() {
+            tracing::warn!("打开目录失败 {}: {e}", dir.display());
+        }
+    }
+
+    pub fn quit(self: &Rc<Self>) {
+        if self.quitting.get() {
+            return;
+        }
+        self.quitting.set(true);
+        let _ = self.cmd_tx.try_send(Command::Shutdown);
+        if !self.service_alive.get() {
+            self.app.quit();
+            return;
+        }
+        // 等 BlueZ 注销期间给个兜底，避免卡住退不出去
+        let app = self.app.clone();
+        glib::timeout_add_seconds_local_once(4, move || {
+            app.quit();
+        });
+    }
+}
+
+fn add_string_action<F: Fn(&str) + 'static>(app: &gtk::Application, name: &str, f: F) {
+    let action = gio::SimpleAction::new(name, Some(VariantTy::STRING));
+    action.connect_activate(move |_, param| {
+        if let Some(s) = param.and_then(|v| v.get::<String>()) {
+            f(&s);
+        }
+    });
+    app.add_action(&action);
+}

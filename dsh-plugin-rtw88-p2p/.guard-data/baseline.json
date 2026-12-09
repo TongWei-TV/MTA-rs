@@ -1,0 +1,8 @@
+kernel=6.12.117+deb13-amd64
+module_kind=downstream
+lsmod_kind=downstream
+pci_driver=rtw_8822be
+downstream_ko=present
+p2p_capable=yes
+p2p_vif_count=0
+checked_at=2026-12-09T12:29:31+08:00

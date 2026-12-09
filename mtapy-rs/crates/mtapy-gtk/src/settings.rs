@@ -1,0 +1,278 @@
+//! 设置窗口：下载位置、自动接收、开机启动。
+
+use std::rc::Rc;
+
+use adw::prelude::*;
+use gtk::gio;
+use mtapy_core::system_device_name;
+use mtapy_receiver::Command;
+
+use crate::Ui;
+
+#[allow(deprecated)]
+pub fn present(ui: &Rc<Ui>) {
+    if let Some(w) = ui.window.borrow().as_ref() {
+        w.present();
+        return;
+    }
+
+    // 设置是普通应用窗口：允许最大化/最小化。
+    // AdwPreferencesWindow 自带头栏但不提供这两个按钮，故改用 ApplicationWindow。
+    let win = adw::ApplicationWindow::builder()
+        .application(&ui.app)
+        .title("MTA 互传设置")
+        .default_width(560)
+        .default_height(640)
+        .build();
+    win.set_hide_on_close(true);
+    let header = adw::HeaderBar::new();
+    header.set_show_end_title_buttons(true);
+
+    let page = adw::PreferencesPage::new();
+    page.set_title("接收");
+
+    // ---- 本机名称 ----
+    let identity = adw::PreferencesGroup::new();
+    identity.set_title("本机");
+    identity.set_description(Some(&format!(
+        "手机互传列表和发送文件时显示的名字。留空则使用系统设备名：{}",
+        system_device_name()
+    )));
+    let name_row = adw::EntryRow::new();
+    name_row.set_title("设备名称");
+    name_row.set_text(&ui.config.borrow().device_name);
+    name_row.set_show_apply_button(true);
+    identity.add(&name_row);
+    page.add(&identity);
+    {
+        let ui = ui.clone();
+        name_row.connect_apply(move |row| {
+            let value = row.text().trim().to_string();
+            if value == ui.config.borrow().device_name {
+                return;
+            }
+            ui.config.borrow_mut().device_name = value.clone();
+            {
+                let cfg = ui.config.borrow();
+                if let Err(e) = crate::config::save(&cfg) {
+                    tracing::warn!("保存配置失败: {e}");
+                }
+            }
+            let _ = ui.cmd_tx.try_send(Command::SetDeviceName(value));
+        });
+    }
+
+    // ---- 接收 ----
+    let group = adw::PreferencesGroup::new();
+    group.set_title("接收");
+    group.set_description(Some("手机通过互传联盟发送文件时的行为"));
+
+    let auto = adw::SwitchRow::new();
+    auto.set_title("自动接收");
+    auto.set_subtitle("收到文件直接开始下载，不再弹出通知按钮询问");
+    auto.set_active(ui.config.borrow().auto_accept);
+    {
+        let ui = ui.clone();
+        auto.connect_active_notify(move |row| {
+            let active = row.is_active();
+            if active == ui.config.borrow().auto_accept {
+                return;
+            }
+            ui.config.borrow_mut().auto_accept = active;
+            {
+                let cfg = ui.config.borrow();
+                if let Err(e) = crate::config::save(&cfg) {
+                    tracing::warn!("保存配置失败: {e}");
+                }
+            }
+            let _ = ui.cmd_tx.try_send(Command::SetAutoAccept(active));
+        });
+    }
+    group.add(&auto);
+
+    let dir_row = adw::ActionRow::new();
+    dir_row.set_title("保存位置");
+    dir_row.set_subtitle(&ui.config.borrow().download_dir);
+    let change = gtk::Button::with_label("更改");
+    change.set_valign(gtk::Align::Center);
+    dir_row.add_suffix(&change);
+    group.add(&dir_row);
+    {
+        let ui = ui.clone();
+        let win = win.clone();
+        let row = dir_row.clone();
+        change.connect_clicked(move |_| {
+            let dialog = gtk::FileDialog::new();
+            dialog.set_title("选择保存目录");
+            let ui = ui.clone();
+            let row = row.clone();
+            dialog.select_folder(Some(&win), None::<&gio::Cancellable>, move |res| {
+                let Ok(file) = res else { return };
+                let Some(path) = file.path() else { return };
+                let shown = path.to_string_lossy().to_string();
+                if let Err(e) = std::fs::create_dir_all(&path) {
+                    tracing::warn!("创建下载目录 {} 失败: {e}", path.display());
+                }
+                ui.config.borrow_mut().download_dir = shown.clone();
+                {
+                    let cfg = ui.config.borrow();
+                    if let Err(e) = crate::config::save(&cfg) {
+                        tracing::warn!("保存配置失败: {e}");
+                    }
+                }
+                row.set_subtitle(&shown);
+                let _ = ui.cmd_tx.try_send(Command::SetDownloadDir(path));
+            });
+        });
+    }
+
+    let autostart = adw::SwitchRow::new();
+    autostart.set_title("开机启动");
+    autostart.set_subtitle("登录后在托盘常驻，自动等手机发送");
+    autostart.set_active(ui.config.borrow().autostart);
+    {
+        let ui = ui.clone();
+        autostart.connect_active_notify(move |row| {
+            let active = row.is_active();
+            if active == ui.config.borrow().autostart {
+                return;
+            }
+            if let Err(e) = crate::config::set_autostart(active) {
+                tracing::warn!("写入开机启动失败: {e}");
+                return;
+            }
+            ui.config.borrow_mut().autostart = active;
+            {
+                let cfg = ui.config.borrow();
+                if let Err(e) = crate::config::save(&cfg) {
+                    tracing::warn!("保存配置失败: {e}");
+                }
+            }
+        });
+    }
+    group.add(&autostart);
+    page.add(&group);
+
+    // ---- 发送 ----
+    let send_group = adw::PreferencesGroup::new();
+    send_group.set_title("发送");
+    send_group.set_description(Some("手机接收本机文件时的行为"));
+
+    // 开关：是否允许用普通 AP 冒充 P2P GO。
+    // 默认关闭。关闭时发送流程不会扫描接收设备列表，避免让用户误以为可用。
+    let ap_emulation = adw::SwitchRow::new();
+    ap_emulation.set_title("用普通 AP 冒充 Wi-Fi Direct GO");
+    ap_emulation.set_subtitle(
+        "本机无线网卡不支持真正的 P2P 模式。开启后会创建一个普通热点近似模拟 \
+         P2P GO 把凭据交给手机——这并非真实 P2P 网络，手机端可能拒绝连接或无法识别。",
+    );
+    ap_emulation.set_active(ui.config.borrow().ap_p2p_emulation);
+    {
+        let ui = ui.clone();
+        ap_emulation.connect_active_notify(move |row| {
+            let active = row.is_active();
+            if active == ui.config.borrow().ap_p2p_emulation {
+                return;
+            }
+            ui.config.borrow_mut().ap_p2p_emulation = active;
+            {
+                let cfg = ui.config.borrow();
+                if let Err(e) = crate::config::save(&cfg) {
+                    tracing::warn!("保存配置失败: {e}");
+                }
+            }
+            tracing::info!(
+                "[SETTINGS] 普通 AP 冒充 P2P GO = {}",
+                if active { "开启" } else { "关闭" }
+            );
+        });
+    }
+    send_group.add(&ap_emulation);
+
+    // 本机发送时声明的品牌（主广播 ServiceData UUID 低字节）。
+    // 默认 0 = 未知品牌，不冒用任何真机厂商；可选映射表内的品牌。
+    let brand_row = adw::ComboRow::new();
+    brand_row.set_title("发送时声明的品牌");
+    brand_row.set_subtitle(
+        "本机不是互传联盟成员，默认声明为「未知品牌(00)」。\
+         选择其他品牌会让扫描端把你识别成对应厂商（品牌为自报字段，可伪造）。",
+    );
+    let choices = mtapy_core::brand::BRAND_CHOICES;
+    let strings = gtk::StringList::new(&[]);
+    for (_, label) in choices {
+        strings.append(label);
+    }
+    brand_row.set_model(Some(&strings));
+    // 找到配置里 adv_brand 对应的下拉项。
+    let current_idx = choices
+        .iter()
+        .position(|(b, _)| *b == ui.config.borrow().adv_brand)
+        .unwrap_or(0) as u32;
+    brand_row.set_selected(current_idx);
+    {
+        let ui = ui.clone();
+        brand_row.connect_selected_notify(move |row| {
+            let idx = row.selected() as usize;
+            let Some(&(brand, label)) = choices.get(idx) else { return };
+            if brand == ui.config.borrow().adv_brand {
+                return;
+            }
+            ui.config.borrow_mut().adv_brand = brand;
+            {
+                let cfg = ui.config.borrow();
+                if let Err(e) = crate::config::save(&cfg) {
+                    tracing::warn!("保存配置失败: {e}");
+                }
+            }
+            // 立即更新环境变量，下一次广播注册即生效（无需重启）。
+            std::env::set_var("MTA_ADV_BRAND", brand.to_string());
+            tracing::info!("[SETTINGS] 发送时声明品牌 = 0x{brand:02x} ({label})");
+        });
+    }
+    send_group.add(&brand_row);
+    page.add(&send_group);
+
+    // ---- 状态 ----
+    let status = adw::PreferencesGroup::new();
+    status.set_title("状态");
+
+    let current = adw::ActionRow::new();
+    current.set_title("接收服务");
+    current.set_subtitle(&ui.tray_state.borrow().detail);
+    status.add(&current);
+
+    let open = adw::ActionRow::new();
+    open.set_title("下载目录");
+    open.set_subtitle(&ui.config.borrow().download_dir);
+    let open_btn = gtk::Button::with_label("打开");
+    open_btn.set_valign(gtk::Align::Center);
+    open.add_suffix(&open_btn);
+    status.add(&open);
+    {
+        let ui = ui.clone();
+        open_btn.connect_clicked(move |_| ui.open_download_dir());
+    }
+    page.add(&status);
+
+    // ---- 关于 ----
+    let about = adw::PreferencesGroup::new();
+    about.set_title("关于");
+    let ver = adw::ActionRow::new();
+    ver.set_title("MTA 互传");
+    ver.set_subtitle(&format!(
+        "版本 {} · GPL-3.0 · 互传联盟 Linux 客户端",
+        env!("CARGO_PKG_VERSION")
+    ));
+    about.add(&ver);
+    page.add(&about);
+
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_child(Some(&page));
+    scroll.set_vexpand(true);
+    toolbar.set_content(Some(&scroll));
+    win.set_content(Some(&toolbar));
+    win.present();
+    *ui.window.borrow_mut() = Some(win);
+}

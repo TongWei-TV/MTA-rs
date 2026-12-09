@@ -1,0 +1,31 @@
+[package]
+name = "mtapy-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MTA 接收方 I/O 层：BLE 广播/GATT + WiFi P2P + WSS 传输"
+
+[dependencies]
+mtapy-core = { path = "../mtapy-core" }
+bluer.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+dbus.workspace = true
+dbus-crossroads.workspace = true
+zbus.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+async-channel.workspace = true
+futures-util.workspace = true
+p256 = { version = "0.14.0", features = ["ecdh", "pkcs8", "arithmetic"] }
+aes = "0.9.4"
+ctr = "0.10.1"
+base64 = "0.23.1"
+rcgen = { version = "0.14.11", features = ["ring"] }
+sha1 = "0.11.0"
+

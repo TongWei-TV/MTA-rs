@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "RTL8822BE P2P driver guard",
+    "description": "Watches the WiFi driver after kernel upgrades. Detects a fall-back to the in-kernel rtw88 driver and shows the reinstall steps for the lwfinger downstream driver with P2P support. Use /p2p status|baseline|detect in chat; includes install and uninstall scripts.",
+    "detail": "docs/DETAIL.md"
+  }
+}

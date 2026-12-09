@@ -1,0 +1,4 @@
+- insert:
+    - id: rtw88-p2p-guard
+      name: '@local/rtw88-p2p-guard'
+      config: {}

@@ -1,0 +1,47 @@
+# ---- 构建产物（最大，必须排除）----
+mtapy-rs/target/
+/target/
+*.rs.bk
+
+# ---- 本地工具链与 sysroot（体积大，且是环境相关）----
+.cargo/
+.rustup/
+.gtk-sysroot/
+.sysroot/
+.pkgconfig/
+
+# ---- Python 依赖 ----
+pydeps/
+__pycache__/
+*.pyc
+
+# ---- 运行时产物 / 日志 ----
+capture.log
+capture_run*.log
+send_capture.log
+mta-linux-new
+*.log
+.run/dbus-monitor.log
+received_files/
+
+# ---- .run 里的大体积调试资料（源码副本 / 假 HOME / P2P 抓包）----
+.run/crates/
+.run/fakehome*/
+.run/p2p/
+.run/real_out/
+.run/wss_out/
+.run/multi_out/
+.run/zipgen/
+.run/dedupe_out/
+.run/icon-preview/
+.run/*.c
+.run/*.json
+
+# ---- 编辑器 / 系统 ----
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# ---- rtw88 驱动源码副本（体积大，非本项目代码）----
+rtw88-p2p/
