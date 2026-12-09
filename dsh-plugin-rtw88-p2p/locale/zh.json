@@ -1,7 +1,0 @@
-{
-  "meta": {
-    "title": "RTL8822BE P2P 驱动守卫",
-    "description": "内核升级后监测无线网卡驱动，判断是否回退成内核自带的 rtw88 驱动，并按方法 A 给出 lwfinger 下游驱动的重装步骤。在聊天框用 /p2p status|baseline|detect 直接操作，附带安装与卸载脚本。",
-    "detail": "docs/DETAIL.md"
-  }
-}

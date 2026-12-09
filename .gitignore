@@ -45,3 +45,13 @@ received_files/
 
 # ---- rtw88 驱动源码副本（体积大，非本项目代码）----
 rtw88-p2p/
+
+# ---- 与本项目无关的本地内容 ----
+# rtw88 P2P 驱动源码/构建产物（外部 DSH 插件 dsh-plugin-rtw88-p2p 的依赖，非本项目代码）
+rtw88-p2p/
+# 红米配对排查的临时日志（分析结论已归档到 docs/）
+bt-pair-debug/*.log
+bt-pair-debug/*.pid
+bt-pair-debug/capture.sh
+# 外部 DSH 插件本体
+dsh-plugin-rtw88-p2p/
