@@ -24,11 +24,8 @@ async fn main() -> Result<()> {
 
     println!("=== mtapy-io 广播验证（主广播 + 扫描响应）===");
 
-    let (profile, bad) = AdvProfile::from_env_or_default();
-    if let Some(b) = bad {
-        eprintln!("未知 MTA_ADV_PROFILE={b}，回退到 {}", profile.name());
-    }
-    println!("广播 profile：{}", profile.name());
+    let (profile, _) = AdvProfile::from_env_or_default();
+    println!("广播构造：{}", profile.name());
 
     let session = bluer::Session::new()
         .await

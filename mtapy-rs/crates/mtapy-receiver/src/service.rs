@@ -156,11 +156,8 @@ pub async fn run(
             config.device_name.trim().to_string()
         },
     );
-    let (profile, bad_profile) = AdvProfile::from_env_or_default();
-    if let Some(bad) = bad_profile {
-        warn!("[SVC] 未知 MTA_ADV_PROFILE={bad:?}，回退到 {}", profile.name());
-    }
-    info!("[SVC] 广播 profile={}（用 MTA_ADV_PROFILE 切换）", profile.name());
+    let (profile, _) = AdvProfile::from_env_or_default();
+    info!("[SVC] 广播构造：{}", profile.name());
 
     info!("[SVC] 注册 GATT…");
     let (gatt, mut p2p_rx) = register_gatt(&conn, &address).await?;

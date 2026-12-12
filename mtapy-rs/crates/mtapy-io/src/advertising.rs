@@ -37,17 +37,7 @@ use tracing::{info, warn};
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use zbus::Connection;
 
-use mtapy_core::{effective_magic, AdvProfile, ScanLayout};
-
-/// 把 profile 的 hex 魔数解码成原始字节（抓包里是二进制，不是 ASCII 字符）。
-/// 魅族前缀 "2ec757c4ed" 是 5 字节 [2e,c7,57,c4,ed]；小米 "2d3b" 是 2 字节 [2d,3b]。
-fn magic_bytes(profile: AdvProfile) -> Vec<u8> {
-    let s = effective_magic(profile);
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("profile magic 是合法 hex"))
-        .collect()
-}
+use mtapy_core::AdvProfile;
 
 const BLUEZ: &str = "org.bluez";
 const ADAPTER: &str = "/org/bluez/hci0";
@@ -60,18 +50,8 @@ const ADV_PATH: &str = "/org/mta/advertisement0";
 ///   设备 UUID 由 `device_id::local_device_id()` 提供（进程内静态的 `Uuid::new_v4()`，
 ///   与 `P2pInfo.id` / 分组 id 同源）。`local_addr` 参数保留仅为兼容旧 API。
 /// - 小米格式：2B 魔数 + 4B 零（真机抓包 `2d3b 00 00 00 00`）。
-pub fn make_main_service_data(_local_addr: &str, profile: AdvProfile) -> Vec<u8> {
-    match profile.scan_layout() {
-        ScanLayout::Meizu => {
-            crate::device_id::device_id_prefix().to_vec()
-        }
-        ScanLayout::Xiaomi => {
-            let mut out = Vec::with_capacity(6);
-            out.extend_from_slice(&magic_bytes(profile)); // 2 字节魔数（原始字节）
-            out.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
-            out
-        }
-    }
+pub fn make_main_service_data(_local_addr: &str, _profile: AdvProfile) -> Vec<u8> {
+    crate::device_id::device_id_prefix().to_vec()
 }
 
 /// 扫描响应的 27 字节数据（名字帧）。
@@ -85,27 +65,12 @@ pub fn make_main_service_data(_local_addr: &str, profile: AdvProfile) -> Vec<u8>
 /// | 25   | 1    | 恒 0（从未写） | 不写 | 不读 |
 /// | 26   | 1    | 固定 `0x01` | 写 | 不读 |
 ///
-/// 本项目默认 `fixed`：前 10 字节取设备 ID 的第 7–16 字符，与主广播 6B
-/// （设备 ID 前 6 位）拼成完整设备 ID，对齐真机关系。A/B 抓包复刻 profile
-/// 保留各自抓到的固定前缀（如魅族 `2ec757c4ed`、小米魔数 `2d3b`）。
-pub fn make_scan_service_data(name: &str, _local_addr: &str, profile: AdvProfile) -> Vec<u8> {
+/// 本项目固定按设备级id 切分：前 10 字节取 UUID hex 的第 7–16 字符，与主广播 6B
+/// （前 6 位）拼成完整设备级id，对齐魅族 APK 实证。
+pub fn make_scan_service_data(name: &str, _local_addr: &str, _profile: AdvProfile) -> Vec<u8> {
     let mut out = Vec::with_capacity(27);
-    match profile.scan_layout() {
-        ScanLayout::Meizu => {
-            if matches!(profile, AdvProfile::Fixed) {
-                // 规则：arraycopy(uuidHex, 6, buf, 0, 10) = UUID hex 第 7–16 字符。
-                out.extend_from_slice(&crate::device_id::device_id_name_prefix());
-            } else {
-                // A/B 抓包复刻：抓到的 10 字节 ASCII hex 前缀直接用。
-                let magic = effective_magic(profile);
-                out.extend_from_slice(magic.as_bytes());
-            }
-        }
-        ScanLayout::Xiaomi => {
-            out.extend_from_slice(&[0x00; 8]);
-            out.extend_from_slice(&magic_bytes(profile));
-        }
-    }
+    // arraycopy(uuidHex, 6, buf, 0, 10) = UUID hex 第 7–16 字符。
+    out.extend_from_slice(&crate::device_id::device_id_name_prefix());
 
     // 10–24：设备名 UTF-8，按 UTF-8 边界截断到 15 字节，右补 0x00。
     let mut name_bytes = mtapy_core::truncate_device_name(name).into_bytes();
@@ -373,36 +338,15 @@ pub async fn ensure_connectable(conn: &Connection) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// 各 profile 生成的扫描响应必须与真机抓包逐字节一致（名称字段除外）。
-    /// 抓包数据见 PROGRESS.md §14.3。
+    /// 扫描响应固定按设备级id 切分；复刻 profile 已移除。
     #[test]
-    fn scan_data_layout_matches_capture() {
-        // 魅族17 抓包：ASCII hex 前缀 "2ec757c4ed"（10 字节 ASCII）+ 名称 + 00 01
-        // 注意魅族前缀在抓包里是 ASCII 字符串，正好 10 字节
+    fn scan_data_layout_uses_device_id() {
         let mac = "C0:B5:D7:59:0F:D0";
-        let meizu17 = make_scan_service_data("MTA-Debian", mac, AdvProfile::Meizu17);
-        assert_eq!(&meizu17[..10], b"2ec757c4ed");
-        assert_eq!(&meizu17[25..27], &[0x00, 0x01]);
-
-        // 魅族21 抓包：ASCII "bf61114b71" + UTF-8 中文名 + 00 01
-        let meizu21 = make_scan_service_data("X", mac, AdvProfile::Meizu21);
-        assert_eq!(&meizu21[..10], b"bf61114b71");
-        assert_eq!(&meizu21[25..27], &[0x00, 0x01]);
-
-        // 小米5 catshare 抓包：8B 零 + 原始字节 2d 3b + "xiaomi5" + 标志
-        let xiaomi = make_scan_service_data("xiaomi5", mac, AdvProfile::Xiaomi5);
-        assert_eq!(&xiaomi[..8], &[0u8; 8]);
-        assert_eq!(&xiaomi[8..10], &[0x2d, 0x3b]);
-        assert_eq!(&xiaomi[10..17], b"xiaomi5");
-        assert_eq!(&xiaomi[25..27], &[0x00, 0x01]);
-
-        assert_eq!(make_scan_service_data("n", mac, AdvProfile::RedmiNote11).len(), 27);
-
-        // Generic：中性魔数 + 名称保留，布局同魅族（10B ASCII 前缀）
-        let generic = make_scan_service_data("MTA-Debian", mac, AdvProfile::Generic);
-        assert_eq!(&generic[..10], b"deadbeef00");
-        assert_eq!(&generic[10..20], b"MTA-Debian");
-        assert_eq!(&generic[25..27], &[0x00, 0x01]);
+        let data = make_scan_service_data("MTA-Debian", mac, AdvProfile::Fixed);
+        assert_eq!(data.len(), 27);
+        assert_eq!(&data[..10], &crate::device_id::device_id_name_prefix());
+        assert_eq!(&data[10..20], b"MTA-Debian");
+        assert_eq!(&data[25..27], &[0x00, 0x01]);
     }
 
     /// fixed（本机默认）名字帧：前 10 字节 = 设备 ID 第 7–16 字符，
@@ -426,55 +370,21 @@ mod tests {
         assert_eq!(data[26], 0x01);
     }
 
-    /// 主广播：魅族=UUID hex 前 6 字符 ASCII；小米=2B 魔数 + 4B 零。
+    /// 主广播：UUID hex 前 6 字符 ASCII（设备级id 切分）。
     #[test]
-    fn main_data_layout_matches_capture() {
-        let meizu = make_main_service_data("C0:B5:D7:59:0F:D0", AdvProfile::Meizu17);
-        // 设备 UUID hex 前 6 位（进程内静态，与 P2pInfo.id / 分组 id 同源）
-        assert_eq!(meizu, crate::device_id::device_id_prefix().to_vec());
-        assert!(!meizu.is_empty());
-
-        let xiaomi = make_main_service_data("C0:B5:D7:59:0F:D0", AdvProfile::Xiaomi5);
-        assert_eq!(&xiaomi[..2], &[0x2d, 0x3b]);
-        assert_eq!(&xiaomi[2..], &[0x00, 0x00, 0x00, 0x00]);
+    fn main_data_layout_uses_device_id() {
+        let v = make_main_service_data("C0:B5:D7:59:0F:D0", AdvProfile::Fixed);
+        assert_eq!(v, crate::device_id::device_id_prefix().to_vec());
     }
 
-    /// 真机抓包里 ServiceUUIDs 含三段；每组的 sd_uuids 必须和抓包一致。
+    /// 主广播 UUID 由 flags+brand 构造，与 MAC 无关；只放一个 128-bit UUID。
     #[test]
-    fn profile_uuids_match_capture() {
-        let (m, s) = AdvProfile::Meizu17.sd_uuids();
-        assert_eq!(m, 0x0132);
-        assert_eq!(s, 0x0100);
-        assert_eq!(AdvProfile::Meizu17.effective_sd_uuids("C0:B5:D7:59:0F:D0").0.to_string(),
-                   "00000132-0000-1000-8000-00805f9b34fb");
-
-        let (m, s) = AdvProfile::Meizu21.sd_uuids();
-        assert_eq!(m, 0x0332);
-        assert_eq!(s, 0x0100);
-
-        let (m, s) = AdvProfile::Xiaomi5.sd_uuids();
-        assert_eq!(m, 0x01ff);
-        assert_eq!(s, 0xffff);
-
-        let (m, s) = AdvProfile::RedmiNote11.sd_uuids();
-        assert_eq!(m, 0x1b1e);
-        assert_eq!(s, 0xffff);
-
-        // Generic 用非厂商 UUID，且不同于任何已知厂商值
-        let (gm, _gs) = AdvProfile::Generic.sd_uuids();
-        assert_ne!(gm, 0x0132);
-        assert_ne!(gm, 0x0332);
-        assert_ne!(gm, 0x01ff);
-        assert_ne!(gm, 0x1b1e);
-
-        // Fixed：主广播 UUID 完全由 flags+brand 构造，与 MAC 无关。
-        // 默认 brand=0x00（未知）、flags 由本机能力探测决定（无探测时保守 0x02）。
+    fn sd_uuids_constructed_from_flags_and_brand() {
         let (f1, _) = AdvProfile::Fixed.effective_sd_uuids("C0:B5:D7:59:0F:D0");
         let (f2, _) = AdvProfile::Fixed.effective_sd_uuids("AA:BB:CC:DD:EE:FF");
-        assert_eq!(f1, f2, "fixed 不依赖 MAC，不同 MAC 结果必须相同");
+        assert_eq!(f1, f2, "不依赖 MAC，不同 MAC 结果必须相同");
+        // 默认 brand=0x00、flags 由能力探测决定（无探测时保守 0x02）
         assert_eq!(f1.to_string(), "00000200-0000-1000-8000-00805f9b34fb");
-
-        // 主广播只放一个 128-bit UUID，避免超过 31 字节上限
-        assert_eq!(AdvProfile::Xiaomi5.service_uuids().len(), 1);
+        assert_eq!(AdvProfile::Fixed.service_uuids().len(), 1);
     }
 }

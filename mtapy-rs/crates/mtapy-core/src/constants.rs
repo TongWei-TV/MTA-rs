@@ -123,14 +123,9 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
-// ---- 广播 profile（抓包复刻，用于 A/B 测试品牌识别）----
+// ---- 广播构造（唯一规则 fixed）----
 //
-// 真机抓包发现：各家互传虽然共用主服务 UUID `00003331`，但 service data 的
-// UUID 和载荷格式不同，而且真机把三段 UUID 都放进 ServiceUUIDs 列表。
-// 这几组 profile 逐一复刻抓到的格式，用环境变量 `MTA_ADV_PROFILE` 切换，
-// 便于观察手机列表里品牌 logo / 名称的变化。
-//
-// 默认 `fixed`：主广播 ServiceData UUID 完全按实证结构固定构造
+// 主广播 ServiceData UUID 按实证结构固定构造
 // `0000 (flags)(brand) - 0000-1000-8000-00805f9b34fb`，
 // 不再从本机 MAC 派生。品牌位来自设置（默认 0x00 未知），能力位由本机
 // 网卡/驱动探测得出（5GHz/加密），首次启动记录、后续比对变化自动更新；
@@ -141,69 +136,20 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 //   小米格式：8B 零 + 2B 魔数 + 15B 名称(UTF-8 补零) + 2B 标志
 // 主广播 6B：魅族格式是 ASCII hex 设备标识；小米格式是 2B 魔数 + 4B 零。
 
-/// 广播 profile：一组抓包复刻的 UUID + service data 生成规则。
+/// 广播构造方式：现行唯一规则 —— 主广播 UUID 按 `flags + brand` 构造，
+/// ServiceData value 由设备级id 切分。早期抓包复刻 profile 已彻底移除。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdvProfile {
-    /// 默认：主广播 UUID 按 `flags + brand` 固定构造（见 [`effective_sd_uuids`]）。
     Fixed,
-    /// 魅族 17（抓包复刻，A/B 用）
-    Meizu17,
-    /// 魅族 21（抓包复刻，A/B 用）
-    Meizu21,
-    /// 小米 5 / catshare（抓包复刻，A/B 用）
-    Xiaomi5,
-    /// 红米 Note 11 Pro+ 的 app 通道（抓包复刻，A/B 用）
-    RedmiNote11,
-    /// 通用/无厂商：保留魅族 UUID 族（验证过可发现、可显示名称），
-    /// 但用中性魔数，目标是让接收方 app 的映射表查不到 → 显示"未识别的设备"。
-    Generic,
-}
-
-/// 扫描响应的布局类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScanLayout {
-    /// 10B hex 前缀 + 15B 名称 + 2B 标志（魅族）。
-    Meizu,
-    /// 8B 零 + 2B 魔数 + 15B 名称 + 2B 标志（小米/catshare）。
-    Xiaomi,
 }
 
 impl AdvProfile {
-    /// 从环境变量 `MTA_ADV_PROFILE` 解析；未知值回退到默认 `fixed` 并给出提示。
     pub fn from_env_or_default() -> (Self, Option<String>) {
-        match std::env::var("MTA_ADV_PROFILE") {
-            Ok(v) => match Self::parse(&v) {
-                Some(p) => (p, None),
-                None => (Self::Fixed, Some(v)),
-            },
-            Err(_) => (Self::Fixed, None),
-        }
-    }
-
-    /// 解析 profile 名字（大小写不敏感，`default` = 默认 fixed）。
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "default" | "fixed" | "brand" | "品牌" => Some(Self::Fixed),
-            // 兼容旧配置：derived 已废弃，映射到 fixed。
-            "derived" | "mac" | "派生" => Some(Self::Fixed),
-            "meizu17" | "魅族17" => Some(Self::Meizu17),
-            "meizu21" | "魅族21" => Some(Self::Meizu21),
-            "xiaomi5" | "小米5" | "catshare" => Some(Self::Xiaomi5),
-            "redmi" | "redmi11" | "redminote11" | "红米" => Some(Self::RedmiNote11),
-            "generic" | "unknown" | "linux" | "debian" | "通用" | "未识别" => Some(Self::Generic),
-            _ => None,
-        }
+        (Self::Fixed, None)
     }
 
     pub fn name(self) -> &'static str {
-        match self {
-            Self::Fixed => "fixed (按 flags+brand 构造, default)",
-            Self::Meizu17 => "meizu17",
-            Self::Meizu21 => "meizu21",
-            Self::Xiaomi5 => "xiaomi5 (catshare)",
-            Self::RedmiNote11 => "redmi-note11 (app)",
-            Self::Generic => "generic (无厂商魔数)",
-        }
+        "fixed (按 flags+brand 构造)"
     }
 
     /// 主广播 ServiceUUIDs 列表。
@@ -217,114 +163,28 @@ impl AdvProfile {
         vec![effective_service_uuid().to_string()]
     }
 
-    /// ServiceData 的两段 UUID（静态厂商值；fixed 见 effective_sd_uuids）。
+    /// ServiceData 两段 UUID 的占位值（实际值由 effective_sd_uuids 按 flags+brand 构造）。
     pub fn sd_uuids(self) -> (u32, u32) {
-        match self {
-            // fixed 的实际值由 effective_sd_uuids 按 flags+brand 构造；
-            // 这里给中性占位，仅用于未走 effective 的旧路径。
-            Self::Fixed => (0x0000, 0x0100),
-            Self::Meizu17 => (0x0132, 0x0100),
-            Self::Meizu21 => (0x0332, 0x0100),
-            Self::Xiaomi5 => (0x01ff, 0xffff),
-            Self::RedmiNote11 => (0x1b1e, 0xffff),
-            // 中性 UUID：不在任何已知厂商抓包里，期望 app 映射表查不到 → 未识别。
-            Self::Generic => (0x4242, 0x4200),
-        }
+        (0x0000, 0x0100)
     }
 
-    /// 实际使用的 ServiceData UUID。
-    ///
-    /// - fixed（默认）：主广播 UUID 按实证结构 `0000 (flags)(brand) - ...` 固定构造，
-    ///   brand 来自 `MTA_ADV_BRAND`（设置里的品牌，默认 0x00 未知），
-    ///   flags 来自本机能力探测（见 [`adv_flags`]）：
-    ///   默认 0x02（支持加密、不声明 5G），`MTA_ADV_FLAGS` 可覆盖。
-    ///   不再从本机 MAC 派生。
-    /// - generic：静态中性值，可用 `MTA_ADV_MAIN_UUID`/`MTA_ADV_SCAN_UUID` 覆盖。
-    /// - 其余抓包复刻 profile：沿用抓包值，仅用于 A/B 实验。
+    /// 实际使用的 ServiceData UUID：按实证结构 `0000 (flags)(brand) - ...` 构造。
+    /// brand 来自 `MTA_ADV_BRAND`（设置里的声明品牌，默认 0x00 未知），
+    /// flags 来自本机能力探测（见 [`adv_flags`]），`MTA_ADV_SCAN_UUID` 可覆盖名字帧 UUID。
     pub fn effective_sd_uuids(self, _local_addr: &str) -> (Uuid, Uuid) {
         const BASE: u128 = 0x0000_0000_0000_1000_8000_00805f9b34fb;
-
-        // fixed：完全按 flags + brand 构造。
-        if matches!(self, Self::Fixed) {
-            let brand = parse_u8_env("MTA_ADV_BRAND").unwrap_or(0x00);
-            let flags = adv_flags();
-            let m = crate::brand::sd_uuid(flags, brand);
-            // 扫描响应用魅族格式的名字帧 UUID（0x0100，与实证一致）。
-            let s = parse_u16_env("MTA_ADV_SCAN_UUID").unwrap_or(0x0100);
-            info_or_eprintln(&format!(
-                "[ADV] fixed 主广播 UUID = 0x{m:04x}（flags=0x{flags:02x}, brand=0x{brand:02x} {}）",
-                crate::brand::brand_name(brand)
-            ));
-            return (
-                Uuid::from_u128(BASE | ((m as u128) << 96)),
-                Uuid::from_u128(BASE | ((s as u128) << 96)),
-            );
-        }
-
-        let (m, s) = if matches!(self, Self::Generic) {
-            (
-                parse_u16_env("MTA_ADV_MAIN_UUID").unwrap_or(self.sd_uuids().0),
-                parse_u16_env("MTA_ADV_SCAN_UUID").unwrap_or(self.sd_uuids().1),
-            )
-        } else {
-            self.sd_uuids()
-        };
-
+        let brand = parse_u8_env("MTA_ADV_BRAND").unwrap_or(0x00);
+        let flags = adv_flags();
+        let m = crate::brand::sd_uuid(flags, brand);
+        let s = parse_u16_env("MTA_ADV_SCAN_UUID").unwrap_or(0x0100);
+        info_or_eprintln(&format!(
+            "[ADV] 主广播 UUID = 0x{m:04x}（flags=0x{flags:02x}, brand=0x{brand:02x} {}）",
+            crate::brand::brand_name(brand)
+        ));
         (
             Uuid::from_u128(BASE | ((m as u128) << 96)),
             Uuid::from_u128(BASE | ((s as u128) << 96)),
         )
-    }
-
-    pub fn scan_layout(self) -> ScanLayout {
-        match self {
-            Self::Fixed | Self::Meizu17 | Self::Meizu21 | Self::Generic => ScanLayout::Meizu,
-            Self::Xiaomi5 | Self::RedmiNote11 => ScanLayout::Xiaomi,
-        }
-    }
-
-    /// 扫描响应的前缀/魔数（未补零前）。
-    pub fn magic(self) -> &'static str {
-        match self {
-            Self::Meizu17 => "2ec757c4ed",
-            Self::Meizu21 => "bf61114b71",
-            Self::Xiaomi5 => "2d3b",
-            Self::RedmiNote11 => "2920",
-            // 中性魔数：不是任何已知厂商的抓包值，期望接收方 app 映射表查不到。
-            // 10 个 ASCII hex 字符（魅族前缀长度），用 "deadbeef" 这种明显非厂商值。
-            Self::Fixed => "deadbeef00",
-            Self::Generic => "deadbeef00",
-        }
-    }
-
-    /// 是否允许用环境变量 `MTA_ADV_MAGIC` 覆盖魔数（A/B 实验用）。
-    pub fn magic_overridable(self) -> bool {
-        matches!(self, Self::Fixed | Self::Generic)
-    }
-}
-
-/// 返回实际使用的魔数：generic profile 允许 `MTA_ADV_MAGIC` 覆盖。
-/// 覆盖值会被截断/补齐到该 profile 期望的 hex 长度（魅族 10 字节 ASCII = 20 hex 字符）。
-pub fn effective_magic(profile: AdvProfile) -> String {
-    let default = profile.magic();
-    if !profile.magic_overridable() {
-        return default.to_string();
-    }
-    match std::env::var("MTA_ADV_MAGIC") {
-        Ok(v) if !v.is_empty() => {
-            let expected = default.len();
-            let mut s: String = v.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-            if s.len() < expected {
-                while s.len() < expected {
-                    s.push('0');
-                }
-            } else {
-                s.truncate(expected);
-            }
-            info_or_eprintln(&format!("[ADV] MTA_ADV_MAGIC 覆盖魔数 = {s}"));
-            s
-        }
-        _ => default.to_string(),
     }
 }
 
