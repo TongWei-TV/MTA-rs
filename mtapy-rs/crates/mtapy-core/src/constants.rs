@@ -132,8 +132,9 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 //
 // 默认 `fixed`：主广播 ServiceData UUID 完全按实证结构固定构造
 // `0000 (flags)(brand) - 0000-1000-8000-00805f9b34fb`，
-// 不再从本机 MAC 派生。品牌位来自设置（默认 0x00 未知），能力位来自
-// `MTA_ADV_FLAGS`（默认 0x02 = 支持加密、不声明 5G）。
+// 不再从本机 MAC 派生。品牌位来自设置（默认 0x00 未知），能力位由本机
+// 网卡/驱动探测得出（5GHz/加密），首次启动记录、后续比对变化自动更新；
+// `MTA_ADV_FLAGS` 可显式覆盖（默认 0x02 = 仅加密、不声明 5G）。
 //
 // 扫描响应 27B 布局按格式分两种：
 //   魅族格式：10B ASCII hex 前缀 + 15B 名称(UTF-8 补零) + 2B 标志
@@ -147,8 +148,8 @@ pub enum AdvProfile {
     Fixed,
     /// 魅族 17（抓包复刻，A/B 用）
     Meizu17,
-    /// 魅族 12（抓包复刻，A/B 用）
-    Meizu12,
+    /// 魅族 21（抓包复刻，A/B 用）
+    Meizu21,
     /// 小米 5 / catshare（抓包复刻，A/B 用）
     Xiaomi5,
     /// 红米 Note 11 Pro+ 的 app 通道（抓包复刻，A/B 用）
@@ -186,7 +187,7 @@ impl AdvProfile {
             // 兼容旧配置：derived 已废弃，映射到 fixed。
             "derived" | "mac" | "派生" => Some(Self::Fixed),
             "meizu17" | "魅族17" => Some(Self::Meizu17),
-            "meizu12" | "魅族12" => Some(Self::Meizu12),
+            "meizu21" | "魅族21" => Some(Self::Meizu21),
             "xiaomi5" | "小米5" | "catshare" => Some(Self::Xiaomi5),
             "redmi" | "redmi11" | "redminote11" | "红米" => Some(Self::RedmiNote11),
             "generic" | "unknown" | "linux" | "debian" | "通用" | "未识别" => Some(Self::Generic),
@@ -198,7 +199,7 @@ impl AdvProfile {
         match self {
             Self::Fixed => "fixed (按 flags+brand 构造, default)",
             Self::Meizu17 => "meizu17",
-            Self::Meizu12 => "meizu12",
+            Self::Meizu21 => "meizu21",
             Self::Xiaomi5 => "xiaomi5 (catshare)",
             Self::RedmiNote11 => "redmi-note11 (app)",
             Self::Generic => "generic (无厂商魔数)",
@@ -223,7 +224,7 @@ impl AdvProfile {
             // 这里给中性占位，仅用于未走 effective 的旧路径。
             Self::Fixed => (0x0000, 0x0100),
             Self::Meizu17 => (0x0132, 0x0100),
-            Self::Meizu12 => (0x0332, 0x0100),
+            Self::Meizu21 => (0x0332, 0x0100),
             Self::Xiaomi5 => (0x01ff, 0xffff),
             Self::RedmiNote11 => (0x1b1e, 0xffff),
             // 中性 UUID：不在任何已知厂商抓包里，期望 app 映射表查不到 → 未识别。
@@ -235,7 +236,8 @@ impl AdvProfile {
     ///
     /// - fixed（默认）：主广播 UUID 按实证结构 `0000 (flags)(brand) - ...` 固定构造，
     ///   brand 来自 `MTA_ADV_BRAND`（设置里的品牌，默认 0x00 未知），
-    ///   flags 来自 `MTA_ADV_FLAGS`（默认 0x02：支持加密、不声明 5G）。
+    ///   flags 来自本机能力探测（见 [`adv_flags`]）：
+    ///   默认 0x02（支持加密、不声明 5G），`MTA_ADV_FLAGS` 可覆盖。
     ///   不再从本机 MAC 派生。
     /// - generic：静态中性值，可用 `MTA_ADV_MAIN_UUID`/`MTA_ADV_SCAN_UUID` 覆盖。
     /// - 其余抓包复刻 profile：沿用抓包值，仅用于 A/B 实验。
@@ -245,7 +247,7 @@ impl AdvProfile {
         // fixed：完全按 flags + brand 构造。
         if matches!(self, Self::Fixed) {
             let brand = parse_u8_env("MTA_ADV_BRAND").unwrap_or(0x00);
-            let flags = parse_u8_env("MTA_ADV_FLAGS").unwrap_or(0x02);
+            let flags = adv_flags();
             let m = crate::brand::sd_uuid(flags, brand);
             // 扫描响应用魅族格式的名字帧 UUID（0x0100，与实证一致）。
             let s = parse_u16_env("MTA_ADV_SCAN_UUID").unwrap_or(0x0100);
@@ -276,7 +278,7 @@ impl AdvProfile {
 
     pub fn scan_layout(self) -> ScanLayout {
         match self {
-            Self::Fixed | Self::Meizu17 | Self::Meizu12 | Self::Generic => ScanLayout::Meizu,
+            Self::Fixed | Self::Meizu17 | Self::Meizu21 | Self::Generic => ScanLayout::Meizu,
             Self::Xiaomi5 | Self::RedmiNote11 => ScanLayout::Xiaomi,
         }
     }
@@ -285,7 +287,7 @@ impl AdvProfile {
     pub fn magic(self) -> &'static str {
         match self {
             Self::Meizu17 => "2ec757c4ed",
-            Self::Meizu12 => "bf61114b71",
+            Self::Meizu21 => "bf61114b71",
             Self::Xiaomi5 => "2d3b",
             Self::RedmiNote11 => "2920",
             // 中性魔数：不是任何已知厂商的抓包值，期望接收方 app 映射表查不到。
@@ -387,6 +389,26 @@ fn parse_u8_env(name: &str) -> Option<u8> {
         return None;
     }
     u8::from_str_radix(s, 16).ok()
+}
+
+/// 检测到的能力位缓存。
+///
+/// 应用启动时由 `mtapy-io::capability` 探测本机网卡/驱动后写入。
+/// 未探测时回退到保守默认 `0x02`（仅支持加密，不声明 5GHz）。
+/// `MTA_ADV_FLAGS` 环境变量始终优先（调试/A-B 实验用）。
+static DETECTED_ADV_FLAGS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+
+/// 主广播能力位：显式环境变量 > 检测结果 > 保守默认 0x02。
+pub fn adv_flags() -> u8 {
+    if let Some(f) = parse_u8_env("MTA_ADV_FLAGS") {
+        return f;
+    }
+    *DETECTED_ADV_FLAGS.get_or_init(|| crate::brand::ADV_FLAG_CRYPT)
+}
+
+/// 由能力检测模块写入检测结果（首次写入生效）。
+pub fn set_detected_adv_flags(flags: u8) {
+    let _ = DETECTED_ADV_FLAGS.set(flags);
 }
 
 fn info_or_eprintln(msg: &str) {

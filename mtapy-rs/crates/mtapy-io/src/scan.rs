@@ -112,6 +112,7 @@ async fn inspect_device(
     adapter: &Adapter,
     addr: bluer::Address,
     own_name: &str,
+    logged_sd: &mut HashSet<String>,
 ) -> Option<FoundDevice> {
     let dev = adapter.device(addr).ok()?;
 
@@ -132,6 +133,23 @@ async fn inspect_device(
         let mut entries: Vec<_> = sd.into_iter().collect();
         entries.sort_by_key(|(k, _)| k.as_u128());
         for (key, data) in &entries {
+            // [CAP] 逐字节记录手机广播的 ServiceData（每个 UUID+值只记一次，
+            // 便于真机对照主广播 6B 与名字帧 27B 的构造规则）。
+            let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
+            let ascii: String = data
+                .iter()
+                .map(|b| if (0x20..0x7f).contains(b) { *b as char } else { '.' })
+                .collect();
+            let log_key = format!("{addr}|{key}|{hex}");
+            if logged_sd.insert(log_key) {
+                info!(
+                    "[CAP][SCAN-SD] {} {} len={} hex={} ascii={ascii:?}",
+                    addr,
+                    key,
+                    data.len(),
+                    hex
+                );
+            }
             // 6 字节帧：从 UUID 解析品牌位与能力位。
             if data.len() == 6 {
                 let u = key.to_string();
@@ -273,6 +291,7 @@ async fn scan_devices(
     futures_util::pin_mut!(events);
 
     let mut devices: HashMap<String, FoundDevice> = HashMap::new();
+    let mut logged_sd: HashSet<String> = HashSet::new();
     let mut last_emit = std::time::Instant::now();
     let deadline = tokio::time::Instant::now() + duration;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -284,7 +303,7 @@ async fn scan_devices(
             }
             Some(evt) = events.next() => {
                 if let AdapterEvent::DeviceAdded(addr) = evt {
-                    if let Some(d) = inspect_device(&adapter, addr, &own_name).await {
+                    if let Some(d) = inspect_device(&adapter, addr, &own_name, &mut logged_sd).await {
                         let changed = devices.get(&d.address) != Some(&d);
                         devices.insert(d.address.clone(), d);
                         if changed {

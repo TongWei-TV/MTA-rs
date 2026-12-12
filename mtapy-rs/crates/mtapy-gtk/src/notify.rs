@@ -7,12 +7,24 @@ use mtapy_io::events::FileMeta;
 
 use crate::APP_ID;
 
-fn transfer_id(task_id: &str) -> String {
-    let safe: String = task_id
+fn safe_part(task_id: &str) -> String {
+    task_id
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    format!("mta-transfer-{safe}")
+        .collect()
+}
+
+/// "收到文件"（带接收/拒绝按钮）的通知 id。
+fn transfer_id(task_id: &str) -> String {
+    format!("mta-transfer-{}", safe_part(task_id))
+}
+
+/// 传输进度 + 传输结果共用的通知 id。
+///
+/// 点击"收到文件"通知的接收按钮后，进度用这个**新 id** 弹横幅；最终
+/// 结果（接收完成/未收齐/终止/失败）也用同一 id 更新，不再覆盖请求通知。
+fn transfer_progress_id(task_id: &str) -> String {
+    format!("mta-transfer-progress-{}", safe_part(task_id))
 }
 
 fn themed(name: &str) -> gio::ThemedIcon {
@@ -84,28 +96,40 @@ pub fn request(app: &gtk::Application, task_id: &str, files: &[FileMeta], total:
     app.send_notification(Some(&transfer_id(task_id)), &n);
 }
 
-/// 下载进度（同一 id 更新，不重弹横幅）。
+/// 传输开始通知：只发一次，带"取消传输"按钮，不随每次进度刷新重弹。
+pub fn transfer_started(app: &gtk::Application, task_id: &str, sender: Option<&str>) {
+    let n = gio::Notification::new("正在接收文件");
+    let body = match sender {
+        Some(s) if !s.is_empty() => format!("来自 {s} · 点击进度或托盘查看状态"),
+        _ => "点击取消按钮可中止传输".to_string(),
+    };
+    n.set_body(Some(&body));
+    n.set_priority(gio::NotificationPriority::Normal);
+    n.set_icon(&themed(APP_ID));
+    n.add_button_with_target_value(
+        "取消传输",
+        "app.cancel-transfer",
+        Some(&task_id.to_variant()),
+    );
+    app.send_notification(Some(&transfer_progress_id(task_id)), &n);
+}
+
+/// 进度更新只更新通知 body，不重新弹横幅（同 id 更新 GNOME 仍会重弹，
+/// 所以调用方只在开始发一次 transfer_started，后续进度只走托盘）。
+#[allow(dead_code)]
 pub fn progress(app: &gtk::Application, task_id: &str, transferred: u64, total: u64) {
     let n = gio::Notification::new("正在接收文件");
-    let pct = if total > 0 {
-        (transferred.saturating_mul(100) / total).min(100)
-    } else {
-        0
-    };
+    let pct = if total > 0 { (transferred.saturating_mul(100) / total).min(100) } else { 0 };
     let body = if total > 0 {
-        format!(
-            "{}% · {} / {}",
-            pct,
-            human_size(transferred),
-            human_size(total)
-        )
+        format!("{pct}% · {} / {}", human_size(transferred), human_size(total))
     } else {
         format!("已收到 {}", human_size(transferred))
     };
     n.set_body(Some(&body));
     n.set_priority(gio::NotificationPriority::Normal);
     n.set_icon(&themed(APP_ID));
-    app.send_notification(Some(&transfer_id(task_id)), &n);
+    n.add_button_with_target_value("取消传输", "app.cancel-transfer", Some(&task_id.to_variant()));
+    app.send_notification(Some(&transfer_progress_id(task_id)), &n);
 }
 
 pub fn saved(app: &gtk::Application, task_id: &str, files: &[std::path::PathBuf], dir: &std::path::Path) {
@@ -124,7 +148,7 @@ pub fn saved(app: &gtk::Application, task_id: &str, files: &[std::path::PathBuf]
     n.set_icon(&themed("emblem-ok-symbolic"));
     n.add_button_with_target_value("打开目录", "app.open-folder", None);
     n.set_default_action_and_target_value("app.open-folder", None);
-    app.send_notification(Some(&transfer_id(task_id)), &n);
+    send_result(app, task_id, &n);
 }
 
 pub fn failed(app: &gtk::Application, task_id: &str, reason: &str) {
@@ -136,11 +160,57 @@ pub fn failed(app: &gtk::Application, task_id: &str, reason: &str) {
     n.set_body(Some(&body));
     n.set_priority(gio::NotificationPriority::High);
     n.set_icon(&themed("dialog-warning-symbolic"));
-    app.send_notification(Some(&transfer_id(task_id)), &n);
+    send_result(app, task_id, &n);
+}
+
+/// 文件未收齐（type=2）的增强通知：本项目作为接收端/发送端都显示。
+pub fn incomplete(app: &gtk::Application, task_id: &str, detail: &str) {
+    let n = gio::Notification::new("文件未收齐");
+    n.set_body(Some(detail));
+    n.set_priority(gio::NotificationPriority::High);
+    n.set_icon(&themed("dialog-warning-symbolic"));
+    send_result(app, task_id, &n);
+}
+
+/// 本机用户主动取消接收（进度通知的"取消传输"按钮）的通知。
+pub fn cancelled_by_user(app: &gtk::Application, task_id: &str) {
+    let n = gio::Notification::new("已取消接收");
+    n.set_body(Some("已通知发送端停止传输"));
+    n.set_priority(gio::NotificationPriority::Normal);
+    n.set_icon(&themed("dialog-warning-symbolic"));
+    send_result(app, task_id, &n);
+}
+
+/// 对端以 type=3 终止传输（no response / user interrupt / user refuse）的增强通知。
+/// 不报"接收完成"——真机接收端的 normalExit 误报行为不照搬。
+pub fn peer_terminated(app: &gtk::Application, task_id: &str, reason: &str) {
+    let title = match reason {
+        "no response" => "对方无响应",
+        "user interrupt" => "对方已取消接收",
+        "user refuse" => "对方拒绝传输",
+        _ => "传输已终止",
+    };
+    let n = gio::Notification::new(title);
+    n.set_body(Some(&format!("传输终止（{reason}）")));
+    n.set_priority(gio::NotificationPriority::High);
+    n.set_icon(&themed("dialog-warning-symbolic"));
+    send_result(app, task_id, &n);
 }
 
 pub fn withdraw(app: &gtk::Application, task_id: &str) {
     app.withdraw_notification(&transfer_id(task_id));
+}
+
+/// 撤回进度/结果通知（取消传输时调用）。
+pub fn withdraw_progress(app: &gtk::Application, task_id: &str) {
+    app.withdraw_notification(&transfer_progress_id(task_id));
+}
+
+/// 发送"结果"通知：先撤回同 id 的进度通知，再 send，确保 GNOME 弹出新横幅。
+fn send_result(app: &gtk::Application, task_id: &str, n: &gio::Notification) {
+    let id = transfer_progress_id(task_id);
+    app.withdraw_notification(&id);
+    app.send_notification(Some(&id), n);
 }
 
 pub fn text(app: &gtk::Application, task_id: &str, text: &str) {

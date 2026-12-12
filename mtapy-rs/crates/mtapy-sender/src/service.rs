@@ -77,8 +77,13 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
     let group_ip = group.ip.clone();
     let group_ssid = group.ssid.clone();
     let group_psk = group.psk.clone();
-    // 设备级固定 ID（从分组凭据来，对齐真机"删分组/重启都不变"的行为）。
-    let send_id = group.id.clone();
+    // 设备级id（生成规则：进程内静态 UUID v4；从分组凭据来，对齐真机"删分组/重启都不变"）：
+    // 用于 P2pInfo.id / WSS senderId，二者真机抓包都是设备级id、非任务 ID。
+    let device_id = group.id.clone();
+    // 业务任务 ID（JSON task_id/id、/download?taskId=）：与真机同规则生成
+    // —— new Random(currentTimeMillis()).nextLong() 的十进制串（可为负数）。
+    let task_id = mtapy_core::task_id::current_task_id();
+    tracing::info!("[SEND] 业务任务 ID = {}（Random(now ms).nextLong()）", task_id);
     let result = async {
         // 2) BLE 连接收方：读 DeviceInfo、写加密后的 P2pInfo（带重试）
         let session = bluer::Session::new().await.context("连接 BlueZ 失败")?;
@@ -94,10 +99,10 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
         tracing::info!("[CAP][SEND-DEVINFO] peer_key = {:?}", ble_client::peer_key(&info).map(|k| format!("{}...(长度{})", &k[..k.len().min(20)], k.len())));
 
         let port = free_port().await?;
-        let info_json = p2p_info_json(&group, port, &send_id, ble_client::peer_key(&info))?;
+        let info_json = p2p_info_json(&group, port, &device_id, ble_client::peer_key(&info))?;
         // ===== [CAP] 采集点：P2pInfo 加密前后对照 =====
         tracing::info!("[CAP][SEND-P2P-PLAIN] 明文凭据(发送前): id={} ssid={} psk={} mac={} port={} freq={}MHz",
-            send_id, group.ssid, group.psk, group.mac, port, group.freq);
+            device_id, group.ssid, group.psk, group.mac, port, group.freq);
         tracing::info!("[CAP][SEND-P2P-FINAL] 最终写入值(可能加密) = {info_json}");
         ble_client::write_p2p_info(&dev, &info_json).await?;
         emit(Event::WaitingReceiver {
@@ -122,7 +127,8 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
     // 3) 启动 WSS + HTTPS 服务，等手机连接/下载/status
     let result = async {
         let cfg = SenderConfig {
-            task_id: send_id.clone(),
+            task_id: task_id.clone(),
+            sender_id: device_id.clone(),
             files: job.files.clone(),
             sender_name: job.sender_name.clone(),
             bind: group_ip.clone(),

@@ -53,7 +53,7 @@ async fn main() -> Result<()> {
         ObjectPath::try_from("/org/mta/advertisement0")?,
         Adv {
             main_data: make_main_service_data("C0:B5:D7:59:0F:D0", AdvProfile::Meizu17),
-            scan_data: make_scan_service_data(device_name(), AdvProfile::Meizu17),
+            scan_data: make_scan_service_data(device_name(), "C0:B5:D7:59:0F:D0", AdvProfile::Meizu17),
         },
     ).await?;
     let unique = conn.unique_name().map(|n| n.to_string()).unwrap_or_default();

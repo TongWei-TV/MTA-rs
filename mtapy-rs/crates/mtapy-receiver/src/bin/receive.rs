@@ -139,6 +139,26 @@ fn main() -> Result<()> {
             Ok(Event::Session(SessionEvent::Rejected { task_id })) => {
                 println!("\n[REQ] 已拒绝 {task_id}");
             }
+            Ok(Event::Session(SessionEvent::Incomplete {
+                received,
+                expected,
+                ..
+            })) => {
+                let detail = match received {
+                    Some(n) => format!("已收 {n} / 共 {expected} 个文件"),
+                    None => format!("对方报告文件未收齐（共 {expected} 个）"),
+                };
+                println!("\n[WARN] 文件未收齐: {detail}");
+                last_decile = 0;
+            }
+            Ok(Event::Session(SessionEvent::PeerTerminated { reason, .. })) => {
+                println!("\n[STOP] 传输被对方终止: {reason}");
+                last_decile = 0;
+            }
+            Ok(Event::Session(SessionEvent::CancelledByUser { task_id })) => {
+                println!("\n[CANCEL] 已取消接收: {task_id}");
+                last_decile = 0;
+            }
             Ok(Event::Session(SessionEvent::Text { text, .. })) => {
                 println!("\n[TEXT] {text}");
             }

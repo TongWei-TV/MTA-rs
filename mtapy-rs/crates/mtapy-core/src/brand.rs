@@ -96,9 +96,26 @@ pub fn flags_from_u16(u: u16) -> u8 {
     (u >> 8) as u8
 }
 
+/// 能力位 bit0：支持 5GHz 直连（蓝牙 ServiceData UUID 高字节）。
+pub const ADV_FLAG_5G: u8 = 1 << 0;
+/// 能力位 bit1：支持 ECDH + AES-CTR 加密（本实现始终支持）。
+pub const ADV_FLAG_CRYPT: u8 = 1 << 1;
+
 /// 构造 16-bit ServiceData UUID：`flags << 8 | brand`。
 pub const fn sd_uuid(flags: u8, brand: u8) -> u16 {
     ((flags as u16) << 8) | brand as u16
+}
+
+/// 由 5GHz / 加密能力拼出能力位（仅低两位有效）。
+pub const fn adv_flags(supports_5g: bool, supports_crypto: bool) -> u8 {
+    let mut flags = 0u8;
+    if supports_5g {
+        flags |= ADV_FLAG_5G;
+    }
+    if supports_crypto {
+        flags |= ADV_FLAG_CRYPT;
+    }
+    flags
 }
 
 /// 构造完整 128-bit ServiceData UUID（蓝牙 Base UUID，含 `1000` 段）。

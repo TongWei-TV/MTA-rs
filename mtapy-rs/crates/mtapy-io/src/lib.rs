@@ -1,16 +1,19 @@
 //! mtapy-io：MTA 接收方的 I/O 层
 //!
 //! - [`advertising`]：LE 广播（主广播 + 扫描响应）
+//! - [`capability`]：本机网卡/驱动能力探测与记录（主广播能力位）
 //! - [`gatt`]：GATT server（CHAR_STATUS / CHAR_P2P）
 //! - [`wifi`]：连手机 P2P 热点（nmcli）、探测 GO 地址
 //! - [`wss`]：TLS + WebSocket 会话、下载 ZIP、解压
 
 pub mod advertising;
 pub mod ap_group;
+pub mod capability;
 pub mod ble_client;
 pub mod bluez_monitor;
 pub mod capture;
 pub mod crypto;
+pub mod device_id;
 pub mod events;
 pub mod gatt;
 pub mod p2p_go;

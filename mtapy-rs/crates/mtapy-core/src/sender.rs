@@ -157,7 +157,9 @@ impl SenderProtocol {
     }
 
     /// 生成本地 status 消息（等待对端确认时用）。
-    pub fn make_status(&mut self, task_id: &str, type_: u8, reason: &str) -> String {
+    ///
+    /// `type=1/2` 按拆包规则不写 reason 键，传 `None`；`type=3` 传 `Some(reason)`。
+    pub fn make_status(&mut self, task_id: &str, type_: u8, reason: Option<&str>) -> String {
         self.status_id += 1;
         crate::protocol::status_msg_typed(self.status_id, task_id, type_, reason)
     }

@@ -27,7 +27,10 @@ use crate::wsframe::{make_frame, read_frame};
 /// 会话配置。
 #[derive(Debug, Clone)]
 pub struct SenderConfig {
+    /// 业务任务 ID（`new Random(now ms).nextLong()` 十进制串，可为负数）。
     pub task_id: String,
+    /// 发送方设备级id（生成规则：进程内静态 UUID v4），写入 sendRequest.senderId。
+    pub sender_id: String,
     pub files: Vec<PathBuf>,
     pub sender_name: String,
     /// 监听地址（P2P GO 的本机 IP），如 `192.168.137.1`；`0.0.0.0` 表示全部。
@@ -375,7 +378,7 @@ async fn handle_ws(
                 let req = SendRequest {
                     task_id: config.task_id.clone(),
                     id: config.task_id.clone(),
-                    sender_id: config.task_id.clone(),
+                    sender_id: config.sender_id.clone(),
                     sender_name: config.sender_name.clone(),
                     file_name: files.first().map(|f| f.name.clone()).unwrap_or_default(),
                     mime_type: "*/*".into(),
@@ -498,6 +501,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         let cfg = SenderConfig {
             task_id: "e2e-task".into(),
+            sender_id: "device-uuid-hex".into(),
             files: vec![file.clone()],
             sender_name: "test-host".into(),
             bind: "127.0.0.1".into(),

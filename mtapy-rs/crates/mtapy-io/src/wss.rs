@@ -17,8 +17,9 @@ use tokio_rustls::TlsConnector;
 use tracing::{info, warn};
 
 use mtapy_core::{
-    ack, cat_share_text_of, files_of, parse_msg, status_msg, status_msg_typed, task_id_of,
-    version_ack, P2pInfo, PROTOCOL_VERSION, STATUS_USER_REFUSE,
+    ack, cat_share_text_of, files_of, parse_msg, status_msg, status_msg_incomplete,
+    status_msg_typed, status_of, task_id_of, version_ack, P2pInfo, PROTOCOL_VERSION,
+    STATUS_USER_REFUSE,
 };
 
 use crate::events::{FileMeta, SessionCtl, SessionEvent};
@@ -224,6 +225,7 @@ async fn http_get(
     port: u16,
     path: &str,
     mut on_progress: impl FnMut(u64, u64),
+    should_cancel: impl Fn() -> bool,
 ) -> Result<Vec<u8>> {
     let mut s = tls_connect(host, port).await?;
     let req = format!(
@@ -269,32 +271,27 @@ async fn http_get(
         .find_map(|l| l.strip_prefix("content-length:"))
         .and_then(|v| v.trim().parse::<usize>().ok());
 
+    // 统一分块读取：每块检查取消标志并上报进度（chunked 的原始字节数近似进度）。
+    // 之前 chunked 用 read_to_end 一次性读完，期间没有任何进度事件。
+    let total = content_len.map(|n| n as u64).unwrap_or(0);
+    loop {
+        if should_cancel() {
+            return Err(anyhow!("用户取消接收"));
+        }
+        let got = tokio::time::timeout(Duration::from_secs(180), s.read(&mut chunk))
+            .await
+            .map_err(|_| anyhow!("下载 body 超时（已收 {} 字节）", body.len()))??;
+        if got == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..got]);
+        let shown = body.len().min(if total > 0 { total as usize } else { usize::MAX }) as u64;
+        on_progress(shown, total);
+    }
     if !chunked {
         if let Some(n) = content_len {
-            let total = n as u64;
-            on_progress(body.len() as u64, total);
-            while body.len() < n {
-                let got = tokio::time::timeout(Duration::from_secs(60), s.read(&mut chunk))
-                    .await
-                    .map_err(|_| anyhow!("下载 body 超时（已收 {} / {} 字节）", body.len(), n))??;
-                if got == 0 {
-                    break;
-                }
-                body.extend_from_slice(&chunk[..got]);
-                on_progress(body.len().min(n) as u64, total);
-            }
             body.truncate(n);
-        } else {
-            tokio::time::timeout(Duration::from_secs(180), s.read_to_end(&mut body))
-                .await
-                .map_err(|_| anyhow!("下载超时"))??;
-            on_progress(body.len() as u64, 0);
         }
-    } else {
-        tokio::time::timeout(Duration::from_secs(180), s.read_to_end(&mut body))
-            .await
-            .map_err(|_| anyhow!("下载超时"))??;
-        on_progress(body.len() as u64, 0);
     }
 
     info!("[CAP][HTTP-BODY] 下载 body 共 {} 字节（chunked={chunked}）", body.len());
@@ -670,6 +667,42 @@ pub async fn run_session(
             continue;
         }
 
+        // 收到对端 status：type=3 显式终止（含 reason）；type=2 对方未收齐。
+        // 拆包实证：接收端 m3/l 不读 reason 就回裸 ack；本项目按文档做增强显示，
+        // 不把 type=3 当成"接收完成"。
+        if msg.name == "status" {
+            let status_task_id = msg
+                .payload
+                .as_ref()
+                .map(task_id_of)
+                .unwrap_or_default();
+            let (type_, reason) = status_of(&msg).unwrap_or((0, String::new()));
+            info!("[STATUS] 收到对端 status: type={type_} reason={reason:?}");
+            let a = ack(msg.id, "status", None);
+            info!("[WSS] >> {a}");
+            let _ = ws.send_text(&a).await;
+            match type_ {
+                3 => {
+                    let r = if reason.is_empty() { "unknown" } else { &reason };
+                    ctl.emit(SessionEvent::PeerTerminated {
+                        task_id: status_task_id,
+                        reason: r.to_string(),
+                    });
+                    break Ok(());
+                }
+                2 => {
+                    ctl.emit(SessionEvent::Incomplete {
+                        task_id: status_task_id,
+                        received: None,
+                        expected: 0,
+                    });
+                    break Ok(());
+                }
+                _ => {}
+            }
+            continue;
+        }
+
         match msg.name.as_str() {
             "versionNegotiation" => {
                 let v = msg
@@ -722,7 +755,7 @@ pub async fn run_session(
 
                     ctl.emit(SessionEvent::Request {
                         task_id: task_id.clone(),
-                        files: metas,
+                        files: metas.clone(),
                         total_size,
                     });
                     if !ctl.decide(&task_id).await {
@@ -732,7 +765,7 @@ pub async fn run_session(
                             counter,
                             &task_id,
                             STATUS_USER_REFUSE,
-                            "user refuse",
+                            Some("user refuse"),
                         );
                         info!("[WSS] >> {st}");
                         let _ = ws.send_text(&st).await;
@@ -743,58 +776,153 @@ pub async fn run_session(
                     }
 
                     let path = format!("/download?taskId={task_id}");
-                    let mut last = Instant::now();
-                    let mut on_progress = |done: u64, total: u64| {
-                        if done == total || last.elapsed() >= Duration::from_millis(150) {
-                            last = Instant::now();
-                            ctl.emit(SessionEvent::Progress {
-                                task_id: task_id.clone(),
-                                transferred: done,
-                                total,
-                            });
-                        }
-                    };
-                    match http_get(&cur_host, port, &path, &mut on_progress).await {
-                        Ok(data) => match save_and_unzip(&data, &task_id, out_dir, &expected) {
-                            Ok(files) => {
-                                info!("[OK] 已保存 {} 个文件", files.len());
-                                ctl.emit(SessionEvent::Saved {
-                                    task_id: task_id.clone(),
-                                    files,
+                    let expected_count = metas.len();
+                    let out_dir_owned = out_dir.to_path_buf();
+                    let expected_owned = expected.clone();
+                    let task_id_owned = task_id.clone();
+                    let ctl_dl = ctl.clone();
+                    let host_owned = cur_host.clone();
+                    // 下载在独立任务里跑；主循环同时监听 WSS 控制帧，
+                    // 以便对端在下载中途发来的 type=3/type=2 status 能及时处理。
+                    let mut dl_task = tokio::spawn(async move {
+                        let mut last = Instant::now();
+                        let mut on_progress = |done: u64, total: u64| {
+                            if done == total || last.elapsed() >= Duration::from_millis(150) {
+                                last = Instant::now();
+                                ctl_dl.emit(SessionEvent::Progress {
+                                    task_id: task_id_owned.clone(),
+                                    transferred: done,
+                                    total,
                                 });
+                            }
+                        };
+                        let cancel = || ctl_dl.is_cancelled();
+                        let mut saved_files: Vec<std::path::PathBuf> = Vec::new();
+                        let mut dl_error: Option<String> = None;
+                        match http_get(&host_owned, port, &path, &mut on_progress, cancel).await {
+                            Ok(data) => {
+                                match save_and_unzip(&data, &task_id_owned, &out_dir_owned, &expected_owned) {
+                                    Ok(files) => saved_files = files,
+                                    Err(e) => {
+                                        warn!("[ERR] 解压失败: {e}");
+                                        dl_error = Some(format!("解压失败: {e}"));
+                                    }
+                                }
                             }
                             Err(e) => {
-                                warn!("[ERR] 解压失败: {e}");
-                                ctl.emit(SessionEvent::Failed {
-                                    task_id: task_id.clone(),
-                                    reason: format!("解压失败: {e}"),
-                                });
+                                warn!("[ERR] 下载失败: {e}");
+                                dl_error = Some(format!("下载失败: {e}"));
                             }
-                        },
-                        Err(e) => {
-                            warn!("[ERR] 下载失败: {e}");
-                            ctl.emit(SessionEvent::Failed {
-                                task_id: task_id.clone(),
-                                reason: format!("下载失败: {e}"),
-                            });
+                        }
+                        (saved_files, dl_error, cancel())
+                    });
+
+                    // 下载期间并发监听 WSS：收到 status 立即取消下载并上报对应事件。
+                    let mut dl_out: Option<(Vec<std::path::PathBuf>, Option<String>, bool)> = None;
+                    let mut peer_status: Option<(u8, String, String)> = None;
+                    while dl_out.is_none() && peer_status.is_none() {
+                        tokio::select! {
+                            done = &mut dl_task => {
+                                dl_out = Some(done.unwrap_or_else(|e| {
+                                    (Vec::new(), Some(format!("下载任务异常: {e}")), false)
+                                }));
+                            }
+                            raw = tokio::time::timeout(Duration::from_millis(500), ws.recv_text()) => {
+                                match raw {
+                                    Ok(Ok(Some(t))) => {
+                                        info!("[CAP][WSS-MSG] 收到文本: {t}");
+                                        if let Some(m) = parse_msg(&t) {
+                                            if m.kind == "action" && m.name == "status" {
+                                                let (ty, reason) = status_of(&m).unwrap_or((0, String::new()));
+                                                let tid = m.payload.as_ref().map(task_id_of).unwrap_or_default();
+                                                let a = ack(m.id, "status", None);
+                                                info!("[WSS] >> {a}");
+                                                let _ = ws.send_text(&a).await;
+                                                if ty == 3 || ty == 2 {
+                                                    peer_status = Some((ty, reason, tid));
+                                                }
+                                            } else {
+                                                let a = ack(m.id, &m.name, None);
+                                                let _ = ws.send_text(&a).await;
+                                            }
+                                        }
+                                    }
+                                    Ok(Ok(None)) => {
+                                        dl_out = Some((Vec::new(), Some("WSS 连接关闭".into()), false));
+                                    }
+                                    Ok(Err(e)) => {
+                                        dl_out = Some((Vec::new(), Some(format!("WSS 错误: {e}")), false));
+                                    }
+                                    Err(_) => {} // 500ms 轮询超时，继续等下载
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                                if ctl.is_cancelled() { break; }
+                            }
                         }
                     }
+                    if let Some((ty, reason, tid)) = peer_status {
+                        dl_task.abort();
+                        if ty == 3 {
+                            ctl.emit(SessionEvent::PeerTerminated {
+                                task_id: tid,
+                                reason: if reason.is_empty() { "unknown".into() } else { reason },
+                            });
+                        } else {
+                            ctl.emit(SessionEvent::Incomplete {
+                                task_id: tid,
+                                received: None,
+                                expected: expected_count,
+                            });
+                        }
+                        break Ok(());
+                    }
+                    let (saved_files, dl_error, cancelled) = dl_out.unwrap_or_else(|| {
+                        (Vec::new(), Some("下载被取消".into()), ctl.is_cancelled())
+                    });
+                    if cancelled {
+                        // 用户主动取消接收：发 type=3 user interrupt
+                        counter += 1;
+                        let st = status_msg_typed(counter, &task_id, 3, Some("user interrupt"));
+                        info!("[WSS] >> {st}");
+                        ws.send_text(&st).await?;
+                        ctl.emit(SessionEvent::CancelledByUser { task_id: task_id.clone() });
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        break Ok(());
+                    }
+                    let received_count = saved_files.len();
+                    counter += 1;
+                    if dl_error.is_none() && received_count == expected_count {
+                        info!("[OK] 已保存 {} 个文件", received_count);
+                        ctl.emit(SessionEvent::Saved { task_id: task_id.clone(), files: saved_files });
+                        let st = status_msg(counter, &task_id);
+                        info!("[WSS] >> {st}");
+                        ws.send_text(&st).await?;
+                    } else {
+                        let reason = dl_error.clone().unwrap_or_else(|| {
+                            format!("文件未收齐: {received_count}/{expected_count}")
+                        });
+                        warn!("[ERR] {reason}");
+                        ctl.emit(SessionEvent::Incomplete {
+                            task_id: task_id.clone(),
+                            received: Some(received_count),
+                            expected: expected_count,
+                        });
+                        let st = status_msg_incomplete(counter, &task_id);
+                        info!("[WSS] >> {st}");
+                        ws.send_text(&st).await?;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    break Ok(());
+                    } // end else-if !task_id.is_empty()
+                } // end "sendRequest" arm
+                other => {
+                    let a = ack(msg.id, other, None);
+                    info!("[WSS] >> {a}");
+                    ws.send_text(&a).await?;
                 }
-
-                counter += 1;
-                let st = status_msg(counter, &task_id);
-                info!("[WSS] >> {st}");
-                ws.send_text(&st).await?;
-                tokio::time::sleep(Duration::from_millis(1500)).await;
-                break Ok(());
             }
-            other => {
-                let a = ack(msg.id, other, None);
-                info!("[WSS] >> {a}");
-                ws.send_text(&a).await?;
-            }
-        }
-    };
+        };
 
     ws.close().await;
     result

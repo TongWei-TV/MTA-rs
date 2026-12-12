@@ -3,7 +3,7 @@
 # 用法：./run_gui.sh [--hidden]
 #
 # 广播格式 A/B 测试：MTA_ADV_PROFILE=<profile> ./run_gui.sh
-#   default/derived (默认, MAC 派生独立 UUID)   meizu17   meizu12
+#   default/derived (默认, MAC 派生独立 UUID)   meizu17   meizu21
 #   xiaomi5(catshare)   redmi(redmi11)   generic
 # 例：MTA_ADV_PROFILE=meizu17 ./run_gui.sh
 set -eu

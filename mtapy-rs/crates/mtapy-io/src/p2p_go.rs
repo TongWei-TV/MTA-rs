@@ -1,8 +1,11 @@
-//! WiFi 建网（发送方角色）：优先用 NetworkManager 开热点 AP。
+//! WiFi 建网（发送方角色）：用 NetworkManager 开热点 AP，凭据同时服务 P2P GO 路径。
 //!
-//! 本机网卡不支持 P2P 模式，因此发送方统一用普通 AP（WPA2-AP）冒充 P2P GO。
-//! 手机收到 BLE 写入的 P2pInfo 后按 SSID/PSK 连接本热点，再连本机 WSS。
-//! 实测 P2P GO 在无线层就是 WPA2-AP，非 P2P 客户端可以连接。
+//! 发送方用普通 AP（WPA2-AP）近似 P2P GO：手机收到 BLE 写入的 P2pInfo 后按
+//! SSID/PSK 连接本热点，再连本机 WSS。凭据（SSID/PSK/ID/freq）持久化在
+//! `p2p_group.json`，P2P GO 与近似 AP 两条路径共用。
+//!
+//! 频段选择：优先 5GHz（依据 `iw list` 实际能力、排除 DFS/disabled），
+//! 不支持 5GHz 时回退 2.4GHz ch1；`MTA_AP_CHANNEL` 可显式覆盖。
 //!
 //! 顺序（见 PROGRESS §18.15）：prepare(只生成凭据) → activate(起热点) →
 //! 等 3s 芯片稳定 → BLE 写凭据 → WSS。这样手机收到凭据时热点已存在。
@@ -19,7 +22,7 @@ use tracing::info;
 /// 建网结果：给手机写的凭据。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupInfo {
-    /// 设备级固定 ID（16 位 hex），写入 P2pInfo.id / WSS senderId。
+    /// 设备级id（生成规则：进程内静态 UUID v4 的 32 位 hex），写入 P2pInfo.id / WSS senderId。
     pub id: String,
     pub ssid: String,
     pub psk: String,
@@ -40,19 +43,89 @@ static AP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// 显式指定的 AP 信道（`MTA_AP_CHANNEL`）。
 ///
-/// 返回 `Some` 表示用户/环境显式指定，此时应覆盖持久化分组里的 `freq`；
-/// 返回 `None` 表示未指定，沿用持久化值（默认 ch1 = 2412MHz）。
+/// 返回 `Some` 表示用户/环境显式指定，此时覆盖持久化分组里的 `freq`；
+/// 返回 `None` 表示未指定，沿用持久化值，无持久化值时按当前网卡能力自动选频。
 fn explicit_ap_channel() -> Option<u32> {
     std::env::var("MTA_AP_CHANNEL")
         .ok()
         .and_then(|s| s.trim().parse().ok())
-        .filter(|c| (1..=14).contains(c) || (36..=165).contains(c))
+        .filter(|c| valid_channel(*c))
 }
 
-/// AP 使用的信道（2.4GHz ch1 = 2412MHz，兼容性最好）。
-/// 可用 `MTA_AP_CHANNEL` 覆盖（1-14 或 36-165）。
+/// 信道是否为可用频段：2.4GHz 1-14，或 5GHz 36-165（含 5.8GHz 149-165）。
+fn valid_channel(ch: u32) -> bool {
+    (1..=14).contains(&ch) || (36..=165).contains(&ch)
+}
+
+/// 频率是否属于 5GHz 频段。
+fn is_5g(freq: u32) -> bool {
+    (5000..=5900).contains(&freq)
+}
+
+/// 频率是否在给定的 `iw list` 可用频率表内（排除 disabled/DFS）。
+fn freq_in_iw_text(freq: u32, text: &str) -> bool {
+    parse_iw_frequencies(text)
+        .iter()
+        .any(|(f, dfs)| *f == freq && !*dfs)
+}
+
+/// 按当前网卡能力选择 AP 信道：优先 5GHz，回退 2.4GHz。
+///
+/// 规则：
+/// 1. `MTA_AP_CHANNEL` 显式指定优先；
+/// 2. 5GHz 首选 ch36/5180MHz（非 DFS、全球通用），其次按 `iw list` 的实际可用频率表选任一非 DFS 5GHz 信道；
+/// 3. 网卡不支持 5GHz 或全部 5GHz 信道被禁用时回退 ch1/2412MHz；
+/// 4. `iw list` 不可用时保守回退 ch1（不改变既有行为）。
 fn ap_channel() -> u32 {
-    explicit_ap_channel().unwrap_or(1)
+    if let Some(ch) = explicit_ap_channel() {
+        return ch;
+    }
+    let Some(text) = iw_list_text() else {
+        return 1;
+    };
+    let freqs = parse_iw_frequencies(&text);
+    for preferred in [5180u32, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825] {
+        if freqs.iter().any(|(f, dfs)| *f == preferred && !*dfs) {
+            return channel_to_freq(preferred) / 5 - 1000;
+        }
+    }
+    // 任何其它可用的非 DFS 5GHz 信道（如 5260/5280 已排除，故这里通常不触发）。
+    if let Some((f, _)) = freqs.iter().find(|(f, dfs)| is_5g(*f) && !*dfs) {
+        return f / 5 - 1000;
+    }
+    1
+}
+
+/// 调用 `iw list`（与 capability 模块一致的路径顺序），失败返回 None。
+fn iw_list_text() -> Option<String> {
+    for p in ["iw", "/usr/sbin/iw", "/sbin/iw"] {
+        if let Ok(out) = std::process::Command::new(p).arg("list").output() {
+            if out.status.success() {
+                return Some(String::from_utf8_lossy(&out.stdout).to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 从 `iw list` 提取可用频率（MHz）及其是否为 DFS 信道。
+/// 只解析 `* 5180.0 MHz [36] (radar detection)` 形式的频率行，跳过 `(disabled)`。
+fn parse_iw_frequencies(text: &str) -> Vec<(u32, bool)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if !t.starts_with('*') || !t.contains("MHz") || t.contains("(disabled)") {
+            continue;
+        }
+        let Some(freq_s) = t.split_whitespace().nth(1) else { continue };
+        let Ok(freq_f) = freq_s.parse::<f64>() else { continue };
+        let freq = freq_f as u32;
+        if freq < 5000 {
+            continue; // 只收集 5GHz 频率；2.4GHz 由回退逻辑固定 ch1 处理
+        }
+        out.push((freq, t.contains("radar detection")));
+    }
+    out
 }
 
 /// 信道 → 频率（MHz）。
@@ -204,14 +277,18 @@ fn synthetic_group_for_capture(ifname: &str) -> GroupInfo {
 ///
 /// 行为对齐真机：分组是本机的，未删除前复用同一份 SSID/PSK/ID。
 /// - `MTA_AP_RESET=1` 时删除持久化分组并重新生成（对应手机"删除 Wi-Fi Direct 分组"）；
-/// - 已存在 `~/.config/mta-linux/ap_group.json` 时直接复用；
+/// - 已存在 `~/.config/mta-linux/p2p_group.json`（或旧 `ap_group.json`，自动迁移）时直接复用；
 /// - 否则生成一次并写回配置。
 pub async fn prepare_ap(ifname: &str) -> GroupInfo {
     let mac = physical_mac(ifname);
+    // 设备级id（生成规则：进程内静态 UUID v4，不持久化），与分组是否重建无关；
+    // 对齐真机「P2pInfo.id 不随 P2P 分组重建而变」的行为。
+    // 注意：进程重启后会换新（真机同样如此）。
+    let device_id = crate::device_id::local_device_id();
     let ch = ap_channel();
     let freq = channel_to_freq(ch);
 
-    // 处理重置请求
+    // 处理重置请求（只重建 SSID/PSK，设备 ID 不变）
     crate::ap_group::reset_if_requested();
 
     let short_name: String = device_name().chars().take(12).collect();
@@ -232,8 +309,9 @@ pub async fn prepare_ap(ifname: &str) -> GroupInfo {
             );
             let _ = std::fs::remove_file(crate::ap_group::group_file());
         } else {
-            // 信道显式指定（MTA_AP_CHANNEL）时覆盖存储值，并回写，
-            // 否则会出现「热点实际在 5GHz，但写进 P2pInfo 的 freq 还是 2.4GHz」的矛盾。
+            // 频段按当前能力决定：显式 MTA_AP_CHANNEL 优先；否则复用仍受支持的
+            // 持久化信道；网卡/频段能力变化（如从 5GHz 网卡换成 2.4GHz 网卡、
+            // 或旧配置停留在 ch1 但本机已支持 5GHz）时按 ap_channel() 重选并回写。
             let (stored_freq, freq_source) = match explicit_ap_channel() {
                 Some(ch) => {
                     let f = channel_to_freq(ch);
@@ -250,11 +328,39 @@ pub async fn prepare_ap(ifname: &str) -> GroupInfo {
                     }
                     (f, "env")
                 }
-                // 未显式指定：沿用存储的信道（默认值 ch1 不覆盖持久化选择）。
-                None => (stored.freq, "stored"),
+                None if stored.freq != 0
+                    && iw_list_text().is_some_and(|t| freq_in_iw_text(stored.freq, &t)) =>
+                {
+                    (stored.freq, "stored")
+                }
+                None => {
+                    let f = freq; // ap_channel() 的结果：优先 5GHz，回退 2.4GHz
+                    if f != stored.freq {
+                        let mut updated = stored.clone();
+                        updated.freq = f;
+                        if let Err(e) = crate::ap_group::save(&updated) {
+                            tracing::warn!("[AP-GROUP] 回写信道失败: {e}");
+                        }
+                        info!(
+                            "[AP-GROUP] 网卡能力变化（或旧配置未选 5GHz），存储信道 {} → {}MHz（已回写）",
+                            stored.freq, f
+                        );
+                    }
+                    (f, "capability")
+                }
             };
+            // 分组 id 统一为物理 MAC 衍生的设备 ID；与旧记录不一致时回写，
+            // 保证重建分组（SSID/PSK 变）时 id 依然稳定。
+            if stored.id != device_id {
+                let mut updated = stored.clone();
+                updated.id = device_id.clone();
+                if let Err(e) = crate::ap_group::save(&updated) {
+                    tracing::warn!("[AP-GROUP] 回写设备 ID 失败: {e}");
+                }
+                info!("[AP-GROUP] 分组 id 统一为设备 ID: {} → {}", stored.id, device_id);
+            }
             let group = GroupInfo {
-                id: stored.id,
+                id: device_id,
                 ssid: stored.ssid,
                 psk: stored.psk,
                 mac: stored.bssid,
@@ -276,7 +382,7 @@ pub async fn prepare_ap(ifname: &str) -> GroupInfo {
     let hash: u32 = host.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
     let ssid = format!("DIRECT-{:02}-{}", hash % 100, short_name);
     let psk = random_psk();
-    let id = crate::ap_group::device_id_from_mac(&mac);
+    let id = device_id.clone();
 
     let stored = crate::ap_group::StoredGroup {
         id: id.clone(),
@@ -533,7 +639,9 @@ pub async fn stop_group(_ifname: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{channel_to_freq, parse_iw_modes, supports_p2p};
+    use super::{
+        channel_to_freq, is_5g, parse_iw_frequencies, parse_iw_modes, supports_p2p, valid_channel,
+    };
 
     #[test]
     fn channel_to_freq_matches_24_and_5ghz() {
@@ -586,5 +694,37 @@ mod tests {
         let psk = super::random_psk();
         assert_eq!(psk.len(), 8);
         assert!(psk.chars().all(|c| c.is_ascii_alphanumeric()));
+    }
+
+    #[test]
+    fn parses_5g_frequencies_excluding_disabled_and_dfs() {
+        let iw = "Band 1:\n\
+                  \t\tFrequencies:\n\
+                  \t\t\t* 2412.0 MHz [1] (20.0 dBm)\n\
+                  \tBand 2:\n\
+                  \t\tFrequencies:\n\
+                  \t\t\t* 5180.0 MHz [36] (23.0 dBm)\n\
+                  \t\t\t* 5260.0 MHz [52] (20.0 dBm) (radar detection)\n\
+                  \t\t\t* 5745.0 MHz [149] (33.0 dBm)\n\
+                  \t\t\t* 5805.0 MHz [161] (disabled)\n";
+        let freqs = parse_iw_frequencies(iw);
+        assert_eq!(freqs, vec![(5180, false), (5260, true), (5745, false)]);
+        assert!(super::freq_in_iw_text(5180, iw));
+        assert!(!super::freq_in_iw_text(5260, iw), "DFS 信道不可用");
+        assert!(!super::freq_in_iw_text(5805, iw), "disabled 信道不可用");
+    }
+
+    #[test]
+    fn band_and_channel_helpers() {
+        assert!(is_5g(5180));
+        assert!(is_5g(5825));
+        assert!(!is_5g(2412));
+        assert!(valid_channel(1));
+        assert!(valid_channel(14));
+        assert!(valid_channel(36));
+        assert!(valid_channel(165));
+        assert!(!valid_channel(0));
+        assert!(!valid_channel(15));
+        assert!(!valid_channel(166));
     }
 }

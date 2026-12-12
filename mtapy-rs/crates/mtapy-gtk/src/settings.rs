@@ -31,37 +31,6 @@ pub fn present(ui: &Rc<Ui>) {
     let page = adw::PreferencesPage::new();
     page.set_title("接收");
 
-    // ---- 本机名称 ----
-    let identity = adw::PreferencesGroup::new();
-    identity.set_title("本机");
-    identity.set_description(Some(&format!(
-        "手机互传列表和发送文件时显示的名字。留空则使用系统设备名：{}",
-        system_device_name()
-    )));
-    let name_row = adw::EntryRow::new();
-    name_row.set_title("设备名称");
-    name_row.set_text(&ui.config.borrow().device_name);
-    name_row.set_show_apply_button(true);
-    identity.add(&name_row);
-    page.add(&identity);
-    {
-        let ui = ui.clone();
-        name_row.connect_apply(move |row| {
-            let value = row.text().trim().to_string();
-            if value == ui.config.borrow().device_name {
-                return;
-            }
-            ui.config.borrow_mut().device_name = value.clone();
-            {
-                let cfg = ui.config.borrow();
-                if let Err(e) = crate::config::save(&cfg) {
-                    tracing::warn!("保存配置失败: {e}");
-                }
-            }
-            let _ = ui.cmd_tx.try_send(Command::SetDeviceName(value));
-        });
-    }
-
     // ---- 接收 ----
     let group = adw::PreferencesGroup::new();
     group.set_title("接收");
@@ -85,7 +54,7 @@ pub fn present(ui: &Rc<Ui>) {
                     tracing::warn!("保存配置失败: {e}");
                 }
             }
-            let _ = ui.cmd_tx.try_send(Command::SetAutoAccept(active));
+            let _ = ui.cmd_tx.borrow().try_send(Command::SetAutoAccept(active));
         });
     }
     group.add(&auto);
@@ -93,6 +62,16 @@ pub fn present(ui: &Rc<Ui>) {
     let dir_row = adw::ActionRow::new();
     dir_row.set_title("保存位置");
     dir_row.set_subtitle(&ui.config.borrow().download_dir);
+    // 更改 + 打开都放在保存位置这一行里。
+    let open_dir = gtk::Button::with_label("打开");
+    open_dir.set_valign(gtk::Align::Center);
+    open_dir.set_tooltip_text(Some("在文件管理器中打开下载目录"));
+    {
+        let ui = ui.clone();
+        open_dir.connect_clicked(move |_| ui.open_download_dir());
+    }
+    dir_row.add_suffix(&open_dir);
+
     let change = gtk::Button::with_label("更改");
     change.set_valign(gtk::Align::Center);
     dir_row.add_suffix(&change);
@@ -121,7 +100,7 @@ pub fn present(ui: &Rc<Ui>) {
                     }
                 }
                 row.set_subtitle(&shown);
-                let _ = ui.cmd_tx.try_send(Command::SetDownloadDir(path));
+                let _ = ui.cmd_tx.borrow().try_send(Command::SetDownloadDir(path));
             });
         });
     }
@@ -235,24 +214,56 @@ pub fn present(ui: &Rc<Ui>) {
     // ---- 状态 ----
     let status = adw::PreferencesGroup::new();
     status.set_title("状态");
+    status.set_description(Some("接收服务运行状态；改了网卡或广播参数后可在此重启服务"));
 
     let current = adw::ActionRow::new();
     current.set_title("接收服务");
     current.set_subtitle(&ui.tray_state.borrow().detail);
     status.add(&current);
 
-    let open = adw::ActionRow::new();
-    open.set_title("下载目录");
-    open.set_subtitle(&ui.config.borrow().download_dir);
-    let open_btn = gtk::Button::with_label("打开");
-    open_btn.set_valign(gtk::Align::Center);
-    open.add_suffix(&open_btn);
-    status.add(&open);
+    let restart_row = adw::ActionRow::new();
+    restart_row.set_title("重启服务");
+    restart_row.set_subtitle("重新探测网卡能力并注册广播（品牌/设备名改动也会立即生效）");
+    let restart_btn = gtk::Button::with_label("重启");
+    restart_btn.set_valign(gtk::Align::Center);
+    restart_row.add_suffix(&restart_btn);
+    status.add(&restart_row);
     {
         let ui = ui.clone();
-        open_btn.connect_clicked(move |_| ui.open_download_dir());
+        restart_btn.connect_clicked(move |_| ui.restart_service());
     }
     page.add(&status);
+
+    // ---- 本机（放在状态下方）----
+    let identity = adw::PreferencesGroup::new();
+    identity.set_title("本机");
+    identity.set_description(Some(&format!(
+        "手机互传列表和发送文件时显示的名字。留空则使用系统设备名：{}",
+        system_device_name()
+    )));
+    let name_row = adw::EntryRow::new();
+    name_row.set_title("设备名称");
+    name_row.set_text(&ui.config.borrow().device_name);
+    name_row.set_show_apply_button(true);
+    identity.add(&name_row);
+    page.add(&identity);
+    {
+        let ui = ui.clone();
+        name_row.connect_apply(move |row| {
+            let value = row.text().trim().to_string();
+            if value == ui.config.borrow().device_name {
+                return;
+            }
+            ui.config.borrow_mut().device_name = value.clone();
+            {
+                let cfg = ui.config.borrow();
+                if let Err(e) = crate::config::save(&cfg) {
+                    tracing::warn!("保存配置失败: {e}");
+                }
+            }
+            let _ = ui.cmd_tx.borrow().try_send(Command::SetDeviceName(value));
+        });
+    }
 
     // ---- 关于 ----
     let about = adw::PreferencesGroup::new();

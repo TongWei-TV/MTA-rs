@@ -21,6 +21,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CERT = os.path.join(HERE, "cert.pem")
 KEY = os.path.join(HERE, "key.pem")
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9443
+# 用例4：no_response 模式 —— sendRequest 后立刻发 type=3 no response status，
+# 验证接收端 wss.rs 的 PeerTerminated 事件（而不是走下载）。
+MODE_NO_RESPONSE = "no_response" in sys.argv
 ZIP_NAME = "hello.txt"
 ZIP_CONTENT = b"hello from fake phone\n"
 FILES = [("hello.txt", b"hello from fake phone\n"),
@@ -141,6 +144,30 @@ def handle(conn):
         print("[fake] >>", msg, flush=True)
         _, _, ack = read_frame(conn)
         print("[fake] <<", ack.decode(errors="replace"), flush=True)
+        if MODE_NO_RESPONSE:
+            # 用例4：模拟发送端确认超时，主动发 type=3 no response status。
+            # 接收端 wss.rs 应解析为 PeerTerminated 事件，不报接收完成。
+            status = (
+                'action:99:status?'
+                + json.dumps(
+                    {
+                        "id": "fake-no-response-1",
+                        "taskId": "fake-no-response-1",
+                        "type": 3,
+                        "reason": "no response",
+                    }
+                )
+            )
+            send_frame(conn, 0x1, status.encode())
+            print("[fake] >>", status, flush=True)
+            # 接收端应回一个裸 ack；读一下确认链路通了
+            try:
+                _, _, ack2 = read_frame(conn)
+                print("[fake] <<", ack2.decode(errors="replace"), flush=True)
+            except Exception as e:
+                print("[fake] 未收到 ack:", e, flush=True)
+            send_frame(conn, 0x8, b"")
+            return
         _, _, status = read_frame(conn)
         print("[fake] <<", status.decode(errors="replace"), flush=True)
         send_frame(conn, 0x8, b"")

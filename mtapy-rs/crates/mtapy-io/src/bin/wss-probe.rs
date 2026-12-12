@@ -2,6 +2,8 @@
 //!
 //! 用法：wss-probe 127.0.0.1 9443 /tmp/out
 //! 配套脚本：.run/fake_phone.py
+//! 加 `events` 参数可打印 SessionEvent 序列（用例4验证 PeerTerminated）。
+//!   wss-probe 127.0.0.1 9443 /tmp/out events
 
 use anyhow::Result;
 use std::path::Path;
@@ -20,6 +22,22 @@ async fn main() -> Result<()> {
     let host = args.next().unwrap_or_else(|| "127.0.0.1".to_string());
     let port: u16 = args.next().unwrap_or_else(|| "9443".to_string()).parse()?;
     let out = args.next().unwrap_or_else(|| "/tmp/mta_out".to_string());
+    let print_events = args.next().as_deref() == Some("events");
 
-    mtapy_io::wss::run_session(&host, port, Path::new(&out), &mtapy_io::SessionCtl::none()).await
+    if print_events {
+        let (tx, rx) = async_channel::unbounded::<mtapy_io::events::SessionEvent>();
+        let printer = tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                println!("[EVENT] {ev:?}");
+            }
+        });
+        let ctl = mtapy_io::SessionCtl::with_cancel(Some(tx), None, Default::default());
+        let result = mtapy_io::wss::run_session(&host, port, Path::new(&out), &ctl).await;
+        drop(ctl);
+        let _ = printer.await;
+        result
+    } else {
+        mtapy_io::wss::run_session(&host, port, Path::new(&out), &mtapy_io::SessionCtl::none())
+            .await
+    }
 }

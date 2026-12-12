@@ -8,6 +8,7 @@ pub mod brand;
 pub mod constants;
 pub mod protocol;
 pub mod sender;
+pub mod task_id;
 
 pub use constants::*;
 pub use protocol::*;

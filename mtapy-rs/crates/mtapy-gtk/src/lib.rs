@@ -143,7 +143,8 @@ impl std::io::Write for TeeWriter {
 pub struct Ui {
     pub app: gtk::Application,
     pub config: RefCell<config::Config>,
-    pub cmd_tx: async_channel::Sender<Command>,
+    /// 当前接收服务的命令发送端；重启服务时会换成新通道。
+    pub cmd_tx: RefCell<async_channel::Sender<Command>>,
     pub events_rx: async_channel::Receiver<Event>,
     pub tray_tx: async_channel::Sender<TrayState>,
     pub tray_state: RefCell<TrayState>,
@@ -154,11 +155,16 @@ pub struct Ui {
     pub send_tx: async_channel::Sender<SendIntent>,
     pub send_status_rx: async_channel::Receiver<String>,
     pub downloading: Cell<bool>,
+    /// 已为该 task 发过"传输中（带取消按钮）"通知，避免每次进度刷新都重弹横幅。
+    pub progress_notified: RefCell<HashMap<String, ()>>,
     pub last_ble: Cell<Option<u16>>,
-    pub last_notify: RefCell<HashMap<String, Instant>>,
     pub texts: RefCell<HashMap<String, String>>,
     pub quitting: Cell<bool>,
     pub service_alive: Cell<bool>,
+    /// 重启服务时置 true：Stopped 事件是预期的，不弹「已停止」提示。
+    restarting: Cell<bool>,
+    /// 当前接收服务线程句柄，重启时用来等待旧实例释放广播槽位。
+    service_handle: RefCell<Option<std::thread::JoinHandle<()>>>,
     /// 适配器是否上电。关蓝牙后要忽略心跳的 `Ble`，否则 30 s 后又被刷回绿色。
     pub bt_on: Cell<bool>,
     unblocking: Cell<bool>,
@@ -168,14 +174,13 @@ pub struct Ui {
     shutdown_sub: RefCell<Option<gio::SignalSubscription>>,
     hold_guard: RefCell<Option<gio::ApplicationHoldGuard>>,
     events_tx: async_channel::Sender<Event>,
-    cmd_rx: RefCell<Option<async_channel::Receiver<Command>>>,
 }
 
 impl Ui {
     fn new(app: gtk::Application) -> Self {
         let cfg = config::load();
         let (events_tx, events_rx) = async_channel::unbounded();
-        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (cmd_tx, _cmd_rx) = async_channel::unbounded();
         let (ui_tx, ui_rx) = async_channel::unbounded();
         let (send_tx, send_rx) = async_channel::unbounded::<SendIntent>();
         let (send_status_tx, send_status_rx) = async_channel::unbounded::<String>();
@@ -260,7 +265,7 @@ impl Ui {
         Self {
             app,
             config: RefCell::new(cfg),
-            cmd_tx,
+            cmd_tx: RefCell::new(cmd_tx),
             events_rx,
             tray_tx,
             tray_state: RefCell::new(TrayState::default()),
@@ -270,11 +275,13 @@ impl Ui {
             send_tx,
             send_status_rx,
             downloading: Cell::new(false),
+            progress_notified: RefCell::new(HashMap::new()),
             last_ble: Cell::new(None),
-            last_notify: RefCell::new(HashMap::new()),
             texts: RefCell::new(HashMap::new()),
             quitting: Cell::new(false),
             service_alive: Cell::new(false),
+            restarting: Cell::new(false),
+            service_handle: RefCell::new(None),
             bt_on: Cell::new(true),
             unblocking: Cell::new(false),
             adv_notify_at: Cell::new(None),
@@ -282,7 +289,6 @@ impl Ui {
             shutdown_sub: RefCell::new(None),
             hold_guard: RefCell::new(None),
             events_tx,
-            cmd_rx: RefCell::new(Some(cmd_rx)),
         }
     }
 
@@ -290,6 +296,17 @@ impl Ui {
         *self.hold_guard.borrow_mut() = Some(self.app.hold());
         gtk::Window::set_default_icon_name(APP_ID);
         config::ensure_download_dir(&self.config.borrow());
+
+        // 首次启动记录网卡/驱动/能力；后续启动比对，变化时更新能力位。
+        // 必须在 spawn_service 之前完成，保证第一次广播注册就用上新能力位。
+        let cap = mtapy_io::capability::refresh();
+        tracing::info!(
+            "[CAP] 能力探测结果: {} 个无线网卡, flags=0x{:02x}, needs_refresh={}",
+            cap.record().nics.len(),
+            cap.record().flags,
+            cap.needs_adv_refresh()
+        );
+
         self.register_actions();
         self.push_tray(TrayState {
             headline: "正在启动…".into(),
@@ -345,13 +362,14 @@ impl Ui {
             cfg.adv_brand,
             mtapy_core::brand::brand_name(cfg.adv_brand)
         );
-        let cmd_rx = self
-            .cmd_rx
-            .borrow_mut()
-            .take()
-            .expect("服务只能启动一次");
+
+        // 每次启动/重启都用全新的命令通道，旧服务的接收端随 shutdown 自然释放。
+        // 事件通道保持不变：spawn_event_loops 里的 events_rx 一直有效。
+        let (cmd_tx, cmd_rx) = async_channel::unbounded::<Command>();
+        *self.cmd_tx.borrow_mut() = cmd_tx;
         self.service_alive.set(true);
-        service::spawn(
+
+        let handle = service::spawn(
             ServiceConfig {
                 download_dir: cfg.download_dir(),
                 auto_accept: cfg.auto_accept,
@@ -360,6 +378,55 @@ impl Ui {
             self.events_tx.clone(),
             cmd_rx,
         );
+        *self.service_handle.borrow_mut() = Some(handle);
+    }
+
+    /// 重启接收服务：先通知旧服务注销广播/GATT，等其线程退出后再拉起新服务。
+    /// 用于设置里的「重启服务」按钮，也用于能力变化后的广播参数重新配置。
+    fn restart_service(self: &Rc<Self>) {
+        if self.restarting.replace(true) {
+            return;
+        }
+        tracing::info!("[UI] 重启接收服务（重新读取品牌/能力位并注册广播）");
+        self.push_tray(TrayState {
+            headline: "正在重启服务…".into(),
+            detail: "重新配置蓝牙广播参数".into(),
+            attention: false,
+        });
+        let _ = self.cmd_tx.borrow().try_send(Command::Shutdown);
+
+        let ui = self.clone();
+        glib::timeout_add_seconds_local_once(2, move || {
+            // 等待旧线程退出（最多再给 1s），避免两个实例抢同一个广播槽位。
+            if let Some(handle) = ui.service_handle.borrow_mut().take() {
+                let (done_tx, done_rx) = async_channel::bounded::<()>(1);
+                std::thread::spawn(move || {
+                    let _ = handle.join();
+                    let _ = done_tx.try_send(());
+                });
+                // 这里已经在主循环，不再阻塞等待；若旧线程仍在跑，再延后一小段。
+                let ui2 = ui.clone();
+                glib::spawn_future_local(async move {
+                    let _ = done_rx.recv().await;
+                    ui2.finish_restart();
+                });
+            } else {
+                ui.finish_restart();
+            }
+        });
+    }
+
+    fn finish_restart(self: &Rc<Self>) {
+        // 重新探测一次：如果用户刚换了网卡，这里能立刻反映到能力位。
+        let cap = mtapy_io::capability::refresh();
+        tracing::info!("[CAP] 重启后能力位 = 0x{:02x}", cap.record().flags);
+        self.spawn_service();
+        // 旧服务的 Stopped 事件可能还在队列里，稍后再清除重启标记，
+        // 避免把预期的旧实例退出误报成「接收服务已停止」。
+        let ui = self.clone();
+        glib::timeout_add_seconds_local_once(1, move || {
+            ui.restarting.set(false);
+        });
     }
 
     fn register_actions(self: &Rc<Self>) {
@@ -368,7 +435,7 @@ impl Ui {
         {
             let ui = self.clone();
             add_string_action(&app, "accept-transfer", move |task_id| {
-                let _ = ui.cmd_tx.try_send(Command::Decide {
+                let _ = ui.cmd_tx.borrow().try_send(Command::Decide {
                     task_id: task_id.to_string(),
                     accept: true,
                 });
@@ -377,11 +444,25 @@ impl Ui {
         {
             let ui = self.clone();
             add_string_action(&app, "reject-transfer", move |task_id| {
-                let _ = ui.cmd_tx.try_send(Command::Decide {
+                let _ = ui.cmd_tx.borrow().try_send(Command::Decide {
                     task_id: task_id.to_string(),
                     accept: false,
                 });
                 notify::withdraw(&ui.app, task_id);
+            });
+        }
+        {
+            let ui = self.clone();
+            add_string_action(&app, "cancel-transfer", move |task_id| {
+                let _ = ui.cmd_tx.borrow().try_send(Command::CancelTransfer {
+                    task_id: task_id.to_string(),
+                });
+                notify::withdraw_progress(&ui.app, task_id);
+                ui.push_tray(TrayState {
+                    headline: "正在取消接收…".into(),
+                    detail: "已通知发送端停止传输".into(),
+                    attention: false,
+                });
             });
         }
         {
@@ -425,6 +506,12 @@ impl Ui {
             let ui = self.clone();
             let action = gio::SimpleAction::new("settings", None);
             action.connect_activate(move |_, _| settings::present(&ui));
+            app.add_action(&action);
+        }
+        {
+            let ui = self.clone();
+            let action = gio::SimpleAction::new("restart-service", None);
+            action.connect_activate(move |_, _| ui.restart_service());
             app.add_action(&action);
         }
         {
@@ -618,9 +705,9 @@ impl Ui {
             }
             Event::Session(se) => self.on_session(se),
             Event::Error { message } => {
-                // 关机/退出过程中 bluetoothd 先停，错误是预期的，不通知用户。
-                if self.quitting.get() {
-                    tracing::info!("退出中忽略服务错误: {message}");
+                // 关机/退出或重启过程中 bluetoothd 先停，错误是预期的，不通知用户。
+                if self.quitting.get() || self.restarting.get() {
+                    tracing::info!("退出/重启中忽略服务错误: {message}");
                     return;
                 }
                 self.service_alive.set(false);
@@ -636,10 +723,13 @@ impl Ui {
                 self.service_alive.set(false);
                 if self.quitting.get() {
                     self.app.quit();
+                } else if self.restarting.get() {
+                    // 重启过程中的旧实例退出是预期的，不提示「已停止」。
+                    tracing::info!("[UI] 旧服务已退出，等待新服务启动");
                 } else {
                     self.push_tray(TrayState {
                         headline: "接收服务已停止".into(),
-                        detail: "退出后重新打开应用".into(),
+                        detail: "可在设置 → 状态里点「重启服务」".into(),
                         attention: true,
                     });
                 }
@@ -655,7 +745,7 @@ impl Ui {
                 total_size,
             } => {
                 self.downloading.set(true);
-                self.last_notify.borrow_mut().remove(&task_id);
+                self.progress_notified.borrow_mut().remove(&task_id);
                 let auto = self.config.borrow().auto_accept;
                 notify::request(&self.app, &task_id, &files, total_size, auto);
                 self.push_tray(TrayState {
@@ -702,12 +792,16 @@ impl Ui {
                     ),
                     attention: false,
                 });
-                if self.should_notify(&task_id, transferred == total) {
-                    notify::progress(&self.app, &task_id, transferred, total);
+                // 进度通知只发一次（带取消按钮），后续进度只更新托盘，
+                // 避免每次刷新都重弹横幅导致点不到"取消传输"。
+                if !self.progress_notified.borrow().contains_key(&task_id) {
+                    self.progress_notified.borrow_mut().insert(task_id.clone(), ());
+                    notify::transfer_started(&self.app, &task_id, None);
                 }
             }
             SessionEvent::Saved { task_id, files } => {
                 self.downloading.set(false);
+                self.progress_notified.borrow_mut().remove(&task_id);
                 let dir = self.config.borrow().download_dir();
                 notify::saved(&self.app, &task_id, &files, &dir);
                 self.push_tray(TrayState {
@@ -718,6 +812,7 @@ impl Ui {
             }
             SessionEvent::Failed { task_id, reason } => {
                 self.downloading.set(false);
+                self.progress_notified.borrow_mut().remove(&task_id);
                 notify::failed(&self.app, &task_id, &reason);
                 self.push_tray(TrayState {
                     headline: "接收失败".into(),
@@ -727,10 +822,49 @@ impl Ui {
             }
             SessionEvent::Rejected { task_id } => {
                 self.downloading.set(false);
+                self.progress_notified.borrow_mut().remove(&task_id);
                 notify::withdraw(&self.app, &task_id);
                 self.push_tray(TrayState {
                     headline: "已拒绝".into(),
                     detail: "等待手机发送".into(),
+                    attention: false,
+                });
+            }
+            SessionEvent::Incomplete {
+                task_id,
+                received,
+                expected,
+            } => {
+                self.downloading.set(false);
+                self.progress_notified.borrow_mut().remove(&task_id);
+                let detail = match received {
+                    Some(n) => format!("已收 {n} / 共 {expected} 个文件"),
+                    None => format!("对方报告文件未收齐（共 {expected} 个）"),
+                };
+                notify::incomplete(&self.app, &task_id, &detail);
+                self.push_tray(TrayState {
+                    headline: "文件未收齐".into(),
+                    detail,
+                    attention: true,
+                });
+            }
+            SessionEvent::PeerTerminated { task_id, reason } => {
+                self.downloading.set(false);
+                self.progress_notified.borrow_mut().remove(&task_id);
+                notify::peer_terminated(&self.app, &task_id, &reason);
+                self.push_tray(TrayState {
+                    headline: "传输已终止".into(),
+                    detail: format!("对方终止：{reason}"),
+                    attention: true,
+                });
+            }
+            SessionEvent::CancelledByUser { task_id } => {
+                self.downloading.set(false);
+                self.progress_notified.borrow_mut().remove(&task_id);
+                notify::cancelled_by_user(&self.app, &task_id);
+                self.push_tray(TrayState {
+                    headline: "已取消接收".into(),
+                    detail: "已通知发送端停止传输".into(),
                     attention: false,
                 });
             }
@@ -739,21 +873,6 @@ impl Ui {
                     .borrow_mut()
                     .insert(task_id.clone(), text.clone());
                 notify::text(&self.app, &task_id, &text);
-            }
-        }
-    }
-
-    fn should_notify(&self, task_id: &str, force: bool) -> bool {
-        if force {
-            return true;
-        }
-        let now = Instant::now();
-        let mut map = self.last_notify.borrow_mut();
-        match map.get(task_id) {
-            Some(t) if now.duration_since(*t) < Duration::from_millis(800) => false,
-            _ => {
-                map.insert(task_id.to_string(), now);
-                true
             }
         }
     }
@@ -812,7 +931,7 @@ impl Ui {
             return;
         }
         self.quitting.set(true);
-        let _ = self.cmd_tx.try_send(Command::Shutdown);
+        let _ = self.cmd_tx.borrow().try_send(Command::Shutdown);
         if !self.service_alive.get() {
             self.app.quit();
             return;

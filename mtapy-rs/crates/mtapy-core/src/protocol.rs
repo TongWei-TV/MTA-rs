@@ -53,22 +53,33 @@ pub fn version_ack(id: u32, version: u32) -> String {
     )
 }
 
-/// 传输完成后的 `action:<n>:status?{...}`。
+/// 传输成功（文件数收齐）的 `action:<n>:status?{...}`。
+///
+/// 对齐魅族 APK 拆包：`type=1` 由两参构造 `StatusExtra(taskId,1)` 生成，
+/// **不写 reason 键**（不是 `"ok"`）。
 pub fn status_msg(counter: u32, task_id: &str) -> String {
-    status_msg_typed(counter, task_id, STATUS_OK, "ok")
+    status_msg_typed(counter, task_id, STATUS_OK, None)
 }
 
-/// 带状态码/原因的 `status`（type 3 = 用户拒绝）。
-pub fn status_msg_typed(counter: u32, task_id: &str, type_: u8, reason: &str) -> String {
-    format!(
-        "action:{counter}:status?{}",
-        json!({
-            "taskId": task_id,
-            "id": task_id,
-            "type": type_,
-            "reason": reason,
-        })
-    )
+/// 传输结束但文件数不足：`type=2`，同样**不写 reason 键**。
+pub fn status_msg_incomplete(counter: u32, task_id: &str) -> String {
+    status_msg_typed(counter, task_id, 2, None)
+}
+
+/// 通用 status 构造器。
+///
+/// - `type=1/2`：拆包实证无 reason 键，故 `reason=None` 时不序列化该键；
+/// - `type=3`：必须有 reason（`user interrupt` / `user refuse` / `no response`）。
+pub fn status_msg_typed(counter: u32, task_id: &str, type_: u8, reason: Option<&str>) -> String {
+    let mut body = json!({
+        "taskId": task_id,
+        "id": task_id,
+        "type": type_,
+    });
+    if let Some(r) = reason {
+        body["reason"] = json!(r);
+    }
+    format!("action:{counter}:status?{body}")
 }
 
 /// 手机通过 CHAR_P2P 下发的 P2P 凭据。
@@ -234,6 +245,13 @@ mod tests {
         assert_eq!(id, "100");
         assert!(rest.contains("\"taskId\":\"task1\""));
         assert!(rest.contains("\"type\":1"));
+        // type=1/2 按拆包规则不带 reason 键
+        assert!(!rest.contains("reason"), "type=1 不应带 reason: {s}");
+        let s2 = status_msg_incomplete(101, "task1");
+        assert!(s2.contains("\"type\":2"));
+        assert!(!s2.contains("reason"), "type=2 不应带 reason: {s2}");
+        let s3 = status_msg_typed(102, "task1", 3, Some("no response"));
+        assert!(s3.contains("\"reason\":\"no response\""));
     }
 
     #[test]

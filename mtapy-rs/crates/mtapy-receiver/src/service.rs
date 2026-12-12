@@ -69,6 +69,8 @@ fn is_shutdown_error(message: &str) -> bool {
 #[derive(Debug, Clone)]
 pub enum Command {
     Decide { task_id: String, accept: bool },
+    /// 用户在传输进度通知里点"取消传输"：停止当前接收并发 `user interrupt`。
+    CancelTransfer { task_id: String },
     SetAutoAccept(bool),
     SetDownloadDir(PathBuf),
     SetDeviceName(String),
@@ -123,6 +125,10 @@ pub async fn run(
         .await
         .context("找不到默认蓝牙适配器")?;
     let address = adapter.address().await?.to_string();
+    // 设备 ID 是进程内静态 UUID（不持久化，重启换新），主广播 6B、
+    // 名字帧 [0:10]、P2pInfo.id、分组 id 全部同源。
+    // register_advertisement 的 local_addr 参数现仅用于 API 兼容，不再派生 ID。
+    info!("[SVC] 本机设备 ID={}", mtapy_io::device_id::local_device_id());
 
     // GATT 和广播必须共用同一个 D-Bus 连接
     let conn = zbus::Connection::system().await?;
@@ -223,6 +229,8 @@ pub async fn run(
     let ask = make_ask(hub.clone());
     let auto_accept = Arc::new(AtomicBool::new(config.auto_accept));
     let out_dir = Arc::new(Mutex::new(config.download_dir.clone()));
+    // 进度通知"取消传输"按钮 → Command::CancelTransfer → 置位 → wss 下载循环读取
+    let cancel_flag = Arc::new(AtomicBool::new(false));
 
     // 会话事件 → UI 事件
     let (session_tx, session_rx) = async_channel::unbounded::<SessionEvent>();
@@ -269,6 +277,10 @@ pub async fn run(
                 match cmd {
                     Ok(Command::Shutdown) | Err(_) => break Ok(()),
                     Ok(Command::Decide { task_id, accept }) => hub.decide(&task_id, accept),
+                    Ok(Command::CancelTransfer { task_id }) => {
+                        info!("[SVC] 用户取消接收 {task_id}");
+                        cancel_flag.store(true, Ordering::SeqCst);
+                    }
                     Ok(Command::SetAutoAccept(v)) => auto_accept.store(v, Ordering::SeqCst),
                     Ok(Command::SetDownloadDir(p)) => {
                         *out_dir.lock().expect("out_dir") = p;
@@ -298,14 +310,16 @@ pub async fn run(
                     Some(bytes) => {
                         info!("\n>>> 收到 P2pInfo: {}", String::from_utf8_lossy(&bytes));
                         let dir = out_dir.lock().expect("out_dir").clone();
-                        let ctl = SessionCtl {
-                            events: Some(session_tx.clone()),
-                            ask: if auto_accept.load(Ordering::SeqCst) {
+                        cancel_flag.store(false, Ordering::SeqCst);
+                        let ctl = SessionCtl::with_cancel(
+                            Some(session_tx.clone()),
+                            if auto_accept.load(Ordering::SeqCst) {
                                 None
                             } else {
                                 Some(ask.clone())
                             },
-                        };
+                            cancel_flag.clone(),
+                        );
                         tokio::spawn(async move {
                             mtapy_io::wss::handle_p2p_with(&bytes, &dir, &ctl).await;
                         });

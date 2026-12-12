@@ -44,6 +44,17 @@ pub enum SessionEvent {
     },
     /// 用户拒绝接收。
     Rejected { task_id: String },
+    /// 文件未收齐（type=2）：接收端发出前/发送端收到后的增强通知。
+    Incomplete {
+        task_id: String,
+        /// 已收文件数 / 期望文件数（接收端可统计；发送端收到 type=2 时为 None）
+        received: Option<usize>,
+        expected: usize,
+    },
+    /// 对端以 type=3 终止传输（含 reason），接收端做增强显示、不报"接收完成"。
+    PeerTerminated { task_id: String, reason: String },
+    /// 本机用户主动取消接收（进度通知里的"取消传输"按钮）。
+    CancelledByUser { task_id: String },
     /// 文本分享（`catShareText`）。
     Text { task_id: String, text: String },
 }
@@ -58,6 +69,9 @@ pub struct SessionCtl {
     pub events: Option<Sender<SessionEvent>>,
     /// `None` = 自动接收（CLI/无 UI）。
     pub ask: Option<AskFn>,
+    /// 当前任务被用户取消接收（进度通知的"取消传输"按钮）。
+    /// `wss.rs` 在下载循环中检查它，置位后发 `user interrupt` 并停止下载。
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SessionCtl {
@@ -65,7 +79,30 @@ impl SessionCtl {
         Self {
             events: None,
             ask: None,
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// 用外部共享的取消标志构造（接收服务把 Command::CancelTransfer 连到这里）。
+    pub fn with_cancel(events: Option<Sender<SessionEvent>>, ask: Option<AskFn>, cancelled: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self { events, ask, cancelled }
+    }
+
+    /// 由 UI 调用：标记当前传输被用户取消。
+    pub fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 下载循环检查：是否已被用户取消。
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 开始新会话时清除上一次的取消标记。
+    pub fn reset_cancel(&self) {
+        self.cancelled
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn emit(&self, ev: SessionEvent) {
