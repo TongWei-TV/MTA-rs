@@ -7,7 +7,7 @@
 //! - [`wss`]：TLS + WebSocket 会话、下载 ZIP、解压
 
 pub mod advertising;
-pub mod ap_group;
+pub mod p2p_group;
 pub mod capability;
 pub mod ble_client;
 pub mod bluez_monitor;

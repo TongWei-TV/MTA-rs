@@ -65,14 +65,14 @@ fn migrate_legacy(path: &Path) -> Option<StoredGroup> {
     let group = load_from(&legacy)?;
     if let Err(e) = save_to(path, &group) {
         tracing::warn!(
-            "[AP-GROUP] 旧分组 {} 迁移到 {} 失败（下次仍会回退读取）: {e}",
+            "[P2P-GROUP] 旧分组 {} 迁移到 {} 失败（下次仍会回退读取）: {e}",
             legacy.display(),
             path.display()
         );
         return Some(group);
     }
     tracing::info!(
-        "[AP-GROUP] 分组配置已迁移: {} → {}（旧文件保留以便回退）",
+        "[P2P-GROUP] 分组配置已迁移: {} → {}（旧文件保留以便回退）",
         legacy.display(),
         path.display()
     );
@@ -122,14 +122,14 @@ pub fn save(group: &StoredGroup) -> std::io::Result<()> {
 }
 
 /// 重置分组（对应手机"删除 Wi-Fi Direct 分组"）：删除配置文件。
-/// 环境变量 `MTA_AP_RESET=1` 也会触发。新、旧两个文件名都删，避免重置后又被旧文件污染。
+/// 环境变量 `MTA_P2P_RESET=1` 也会触发。新、旧两个文件名都删，避免重置后又被旧文件污染。
 pub fn reset_if_requested() -> bool {
-    let requested = std::env::var("MTA_AP_RESET").as_deref() == Ok("1");
+    let requested = std::env::var("MTA_P2P_RESET").as_deref() == Ok("1");
     if requested {
         for path in [group_file(), legacy_group_file()] {
             if path.exists() {
                 let _ = std::fs::remove_file(&path);
-                tracing::info!("[AP-GROUP] MTA_AP_RESET=1，已删除持久化分组: {}", path.display());
+                tracing::info!("[P2P-GROUP] MTA_P2P_RESET=1，已删除持久化分组: {}", path.display());
             }
         }
     }

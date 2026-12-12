@@ -5,7 +5,7 @@
 //! `p2p_group.json`，P2P GO 与近似 AP 两条路径共用。
 //!
 //! 频段选择：优先 5GHz（依据 `iw list` 实际能力、排除 DFS/disabled），
-//! 不支持 5GHz 时回退 2.4GHz ch1；`MTA_AP_CHANNEL` 可显式覆盖。
+//! 不支持 5GHz 时回退 2.4GHz ch1；`MTA_P2P_CHANNEL` 可显式覆盖。
 //!
 //! 顺序（见 PROGRESS §18.15）：prepare(只生成凭据) → activate(起热点) →
 //! 等 3s 芯片稳定 → BLE 写凭据 → WSS。这样手机收到凭据时热点已存在。
@@ -41,12 +41,12 @@ const AP_CONNECTION: &str = "mta-linux-ap";
 static DISABLED_WIFI: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static AP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// 显式指定的 AP 信道（`MTA_AP_CHANNEL`）。
+/// 显式指定的 P2P 信道（`MTA_P2P_CHANNEL`）。
 ///
 /// 返回 `Some` 表示用户/环境显式指定，此时覆盖持久化分组里的 `freq`；
 /// 返回 `None` 表示未指定，沿用持久化值，无持久化值时按当前网卡能力自动选频。
 fn explicit_ap_channel() -> Option<u32> {
-    std::env::var("MTA_AP_CHANNEL")
+    std::env::var("MTA_P2P_CHANNEL")
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .filter(|c| valid_channel(*c))
@@ -69,10 +69,10 @@ fn freq_in_iw_text(freq: u32, text: &str) -> bool {
         .any(|(f, dfs)| *f == freq && !*dfs)
 }
 
-/// 按当前网卡能力选择 AP 信道：优先 5GHz，回退 2.4GHz。
+/// 按当前网卡能力选择 P2P 信道：优先 5GHz，回退 2.4GHz。
 ///
 /// 规则：
-/// 1. `MTA_AP_CHANNEL` 显式指定优先；
+/// 1. `MTA_P2P_CHANNEL` 显式指定优先；
 /// 2. 5GHz 首选 ch36/5180MHz（非 DFS、全球通用），其次按 `iw list` 的实际可用频率表选任一非 DFS 5GHz 信道；
 /// 3. 网卡不支持 5GHz 或全部 5GHz 信道被禁用时回退 ch1/2412MHz；
 /// 4. `iw list` 不可用时保守回退 ch1（不改变既有行为）。
@@ -150,7 +150,7 @@ pub fn freq_to_channel(freq: u32) -> u32 {
 
 /// 不支持 P2P 时的用户可读错误（保留给测试/提示，生产流程不再用它阻断）。
 pub fn unsupported_message(ifname: &str) -> String {
-    format!("无线网卡 {ifname} 不支持 WiFi P2P 模式，将使用热点 AP 模式发送。")
+    format!("无线网卡 {ifname} 不支持 WiFi P2P 模式，将使用热点 AP 模式近似 P2P GO 发送。")
 }
 
 /// 检查网卡是否支持 P2P 模式（仅诊断用，发送流程不再依赖它）。
@@ -244,7 +244,7 @@ fn short_err(out: &std::process::Output) -> String {
     s.replace('\n', " ").chars().take(200).collect()
 }
 
-/// 建网（生产路径）：统一用 NetworkManager 热点 AP 模式。
+/// 建网（生产路径）：统一用 NetworkManager 热点 AP 模式（近似 P2P GO）。
 ///
 /// 采集专用开关 `MTA_SEND_CAPTURE=1` 会注入合成组（不真起热点），
 /// 仅用于抓 BLE/WSS 数据，不影响正常发送。
@@ -255,8 +255,8 @@ pub async fn start_group(ifname: &str, _timeout: Duration) -> anyhow::Result<Gro
         return Ok(g);
     }
 
-    let mut group = prepare_ap(ifname).await;
-    activate_ap(&mut group).await?;
+    let mut group = prepare_group(ifname).await;
+    activate_group(&mut group).await?;
     Ok(group)
 }
 
@@ -276,10 +276,10 @@ fn synthetic_group_for_capture(ifname: &str) -> GroupInfo {
 /// 第一步：准备热点凭据（不启动热点，避免 BLE 连接被 WiFi 切换打断）。
 ///
 /// 行为对齐真机：分组是本机的，未删除前复用同一份 SSID/PSK/ID。
-/// - `MTA_AP_RESET=1` 时删除持久化分组并重新生成（对应手机"删除 Wi-Fi Direct 分组"）；
+/// - `MTA_P2P_RESET=1` 时删除持久化分组并重新生成（对应手机"删除 Wi-Fi Direct 分组"）；
 /// - 已存在 `~/.config/mta-linux/p2p_group.json`（或旧 `ap_group.json`，自动迁移）时直接复用；
 /// - 否则生成一次并写回配置。
-pub async fn prepare_ap(ifname: &str) -> GroupInfo {
+pub async fn prepare_group(ifname: &str) -> GroupInfo {
     let mac = physical_mac(ifname);
     // 设备级id（生成规则：进程内静态 UUID v4，不持久化），与分组是否重建无关；
     // 对齐真机「P2pInfo.id 不随 P2P 分组重建而变」的行为。
@@ -289,27 +289,27 @@ pub async fn prepare_ap(ifname: &str) -> GroupInfo {
     let freq = channel_to_freq(ch);
 
     // 处理重置请求（只重建 SSID/PSK，设备 ID 不变）
-    crate::ap_group::reset_if_requested();
+    crate::p2p_group::reset_if_requested();
 
     let short_name: String = device_name().chars().take(12).collect();
 
-    if let Some(stored) = crate::ap_group::load() {
+    if let Some(stored) = crate::p2p_group::load() {
         // 硬件变化保护：换了网卡（物理 MAC 变了）时旧分组凭据失效，重新生成。
         if stored.bssid != mac && mac != "00:00:00:00:00:00" {
             info!(
-                "[AP-GROUP] 物理 MAC 变化（{} → {}），丢弃旧分组并重建",
+                "[P2P-GROUP] 物理 MAC 变化（{} → {}），丢弃旧分组并重建",
                 stored.bssid, mac
             );
-            let _ = std::fs::remove_file(crate::ap_group::group_file());
+            let _ = std::fs::remove_file(crate::p2p_group::group_file());
         } else if !stored.ssid.ends_with(&format!("-{short_name}")) {
             // 旧版本 SSID 后缀是主机名；现在统一为 MTA-<os>，重建一次。
             info!(
-                "[AP-GROUP] SSID 仍是旧命名（{}），改为 DIRECT-xx-{} 并重建",
+                "[P2P-GROUP] SSID 仍是旧命名（{}），改为 DIRECT-xx-{} 并重建",
                 stored.ssid, short_name
             );
-            let _ = std::fs::remove_file(crate::ap_group::group_file());
+            let _ = std::fs::remove_file(crate::p2p_group::group_file());
         } else {
-            // 频段按当前能力决定：显式 MTA_AP_CHANNEL 优先；否则复用仍受支持的
+            // 频段按当前能力决定：显式 MTA_P2P_CHANNEL 优先；否则复用仍受支持的
             // 持久化信道；网卡/频段能力变化（如从 5GHz 网卡换成 2.4GHz 网卡、
             // 或旧配置停留在 ch1 但本机已支持 5GHz）时按 ap_channel() 重选并回写。
             let (stored_freq, freq_source) = match explicit_ap_channel() {
@@ -318,11 +318,11 @@ pub async fn prepare_ap(ifname: &str) -> GroupInfo {
                     if f != stored.freq {
                         let mut updated = stored.clone();
                         updated.freq = f;
-                        if let Err(e) = crate::ap_group::save(&updated) {
-                            tracing::warn!("[AP-GROUP] 回写信道失败: {e}");
+                        if let Err(e) = crate::p2p_group::save(&updated) {
+                            tracing::warn!("[P2P-GROUP] 回写信道失败: {e}");
                         }
                         info!(
-                            "[AP-GROUP] MTA_AP_CHANNEL={ch} 覆盖存储信道: {} → {}MHz（已回写）",
+                            "[P2P-GROUP] MTA_P2P_CHANNEL={ch} 覆盖存储信道: {} → {}MHz（已回写）",
                             stored.freq, f
                         );
                     }
@@ -338,11 +338,11 @@ pub async fn prepare_ap(ifname: &str) -> GroupInfo {
                     if f != stored.freq {
                         let mut updated = stored.clone();
                         updated.freq = f;
-                        if let Err(e) = crate::ap_group::save(&updated) {
-                            tracing::warn!("[AP-GROUP] 回写信道失败: {e}");
+                        if let Err(e) = crate::p2p_group::save(&updated) {
+                            tracing::warn!("[P2P-GROUP] 回写信道失败: {e}");
                         }
                         info!(
-                            "[AP-GROUP] 网卡能力变化（或旧配置未选 5GHz），存储信道 {} → {}MHz（已回写）",
+                            "[P2P-GROUP] 网卡能力变化（或旧配置未选 5GHz），存储信道 {} → {}MHz（已回写）",
                             stored.freq, f
                         );
                     }
@@ -354,10 +354,10 @@ pub async fn prepare_ap(ifname: &str) -> GroupInfo {
             if stored.id != device_id {
                 let mut updated = stored.clone();
                 updated.id = device_id.clone();
-                if let Err(e) = crate::ap_group::save(&updated) {
-                    tracing::warn!("[AP-GROUP] 回写设备 ID 失败: {e}");
+                if let Err(e) = crate::p2p_group::save(&updated) {
+                    tracing::warn!("[P2P-GROUP] 回写设备 ID 失败: {e}");
                 }
-                info!("[AP-GROUP] 分组 id 统一为设备 ID: {} → {}", stored.id, device_id);
+                info!("[P2P-GROUP] 分组 id 统一为设备 ID: {} → {}", stored.id, device_id);
             }
             let group = GroupInfo {
                 id: device_id,
@@ -369,7 +369,7 @@ pub async fn prepare_ap(ifname: &str) -> GroupInfo {
                 freq: stored_freq,
             };
             info!(
-                "[AP-GROUP] 复用已保存的分组: id={} ssid={} psk={} bssid={} freq={}MHz（来源: {freq_source}）",
+                "[P2P-GROUP] 复用已保存的分组: id={} ssid={} psk={} bssid={} freq={}MHz（来源: {freq_source}）",
                 group.id, group.ssid, group.psk, group.mac, group.freq
             );
             return group;
@@ -384,17 +384,17 @@ pub async fn prepare_ap(ifname: &str) -> GroupInfo {
     let psk = random_psk();
     let id = device_id.clone();
 
-    let stored = crate::ap_group::StoredGroup {
+    let stored = crate::p2p_group::StoredGroup {
         id: id.clone(),
         ssid: ssid.clone(),
         psk: psk.clone(),
         bssid: mac.clone(),
         freq,
     };
-    if let Err(e) = crate::ap_group::save(&stored) {
-        tracing::warn!("[AP-GROUP] 保存分组失败（下次会重新生成）: {e}");
+    if let Err(e) = crate::p2p_group::save(&stored) {
+        tracing::warn!("[P2P-GROUP] 保存分组失败（下次会重新生成）: {e}");
     } else {
-        info!("[AP-GROUP] 新分组已保存: {}", crate::ap_group::group_file().display());
+        info!("[P2P-GROUP] 新分组已保存: {}", crate::p2p_group::group_file().display());
     }
 
     let group = GroupInfo {
@@ -430,8 +430,8 @@ fn random_psk() -> String {
 }
 
 /// 第二步：真正启动 NM 热点，并读回实际信道频率写入 group.freq。
-pub async fn activate_ap(group: &mut GroupInfo) -> anyhow::Result<()> {
-    info!("[AP] 启动 NetworkManager 热点（AP 模式）…");
+pub async fn activate_group(group: &mut GroupInfo) -> anyhow::Result<()> {
+    info!("[AP] 启动 NetworkManager 热点（AP 模式，近似 P2P GO）…");
 
     // 记录并临时关闭其它 WiFi 连接的 autoconnect，防止会话中被切走（PROGRESS §18.14）。
     let mut disabled = Vec::new();
@@ -524,14 +524,14 @@ pub async fn activate_ap(group: &mut GroupInfo) -> anyhow::Result<()> {
                 info!("[AP] 实际 BSSID 修正: {} → {}", group.mac, bssid);
                 group.mac = bssid;
                 // 同步持久化，避免下次复用旧 BSSID（cloned-mac-address 已固定，理论上不会走到这）。
-                let stored = crate::ap_group::StoredGroup {
+                let stored = crate::p2p_group::StoredGroup {
                     id: group.id.clone(),
                     ssid: group.ssid.clone(),
                     psk: group.psk.clone(),
                     bssid: group.mac.clone(),
                     freq: group.freq,
                 };
-                let _ = crate::ap_group::save(&stored);
+                let _ = crate::p2p_group::save(&stored);
             }
         }
     }

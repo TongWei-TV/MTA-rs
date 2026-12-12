@@ -60,13 +60,13 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
     });
 
     // 1) 准备热点凭据 → 启动 AP → 等芯片稳定 → BLE 写凭据（顺序见 PROGRESS §18.15）。
-    //    本机网卡不支持 P2P，统一走 NetworkManager 热点 AP 模式。
+    //    本机网卡不支持 P2P，统一走 NetworkManager 热点 P2P GO 模式。
     let ifname = "wlp2s0";
-    let mut group = p2p_go::prepare_ap(ifname).await;
+    let mut group = p2p_go::prepare_group(ifname).await;
     // 采集模式：不真起热点，让流程走到 BLE 写凭据后超时（与之前采集一致）。
     let capture_mode = std::env::var("MTA_SEND_CAPTURE").as_deref() == Ok("1");
     if !capture_mode {
-        if let Err(e) = p2p_go::activate_ap(&mut group).await {
+        if let Err(e) = p2p_go::activate_group(&mut group).await {
             emit(Event::Failed { reason: format!("{e:#}") });
             emit(Event::Finished);
             return Err(e).context("启动热点 AP 失败");
