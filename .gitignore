@@ -24,18 +24,10 @@ mta-linux-new
 .run/dbus-monitor.log
 received_files/
 
-# ---- .run 里的大体积调试资料（源码副本 / 假 HOME / P2P 抓包）----
-.run/crates/
-.run/fakehome*/
-.run/p2p/
-.run/real_out/
-.run/wss_out/
-.run/multi_out/
-.run/zipgen/
-.run/dedupe_out/
-.run/icon-preview/
-.run/*.c
-.run/*.json
+# ---- .run：本机环境脚本 / 调试产物，默认不入库 ----
+# 唯一例外：setup-gtk-sysroot.sh 是可再生的无-root GTK 环境搭建脚本，需要进 Git。
+/.run/*
+!/.run/setup-gtk-sysroot.sh
 
 # ---- 编辑器 / 系统 ----
 .DS_Store
