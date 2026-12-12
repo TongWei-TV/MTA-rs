@@ -24,8 +24,7 @@ mta-linux-new
 .run/dbus-monitor.log
 received_files/
 
-# ---- .run：本机环境脚本 / 调试产物，默认不入库 ----
-# 可复用的无-root GTK 环境搭建脚本放在 tools/（进 Git）。
+# ---- .run：本机环境脚本 / 调试产物（含 setup-gtk-sysroot.sh），不入库 ----
 /.run/*
 
 # ---- 编辑器 / 系统 ----
