@@ -50,3 +50,6 @@ dsh-plugin-rtw88-p2p/
 /bt-pair-debug/
 # 图标调试预览图（已内嵌到代码中，无需入库）
 /docs/icon-preview/
+
+# 本机测试/调试脚本（集中在 dev-tools/，本地保留，不入库）
+/dev-tools/
