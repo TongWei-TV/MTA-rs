@@ -28,6 +28,8 @@ pub struct Config {
     pub auto_accept: bool,
     /// 手机看到的设备名；空则用系统设备名。
     pub device_name: String,
+    /// 是否开启加密接收：CHAR_STATUS 输出 P-256 公钥，收到加密 P2pInfo 时解密。
+    pub encrypt_receive: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -160,7 +162,7 @@ pub async fn run(
     info!("[SVC] 广播构造：{}", profile.name());
 
     info!("[SVC] 注册 GATT…");
-    let (gatt, mut p2p_rx) = register_gatt(&conn, &address).await?;
+    let (gatt, mut p2p_rx) = register_gatt(&conn, &address, config.encrypt_receive).await?;
     info!("[SVC] 注册广播…");
     // 广播注册失败常见于控制器广播状态卡死。不自动重启适配器
     // （会断开用户的耳机/键鼠），而是提示用户手动关开蓝牙，同时后台重试。

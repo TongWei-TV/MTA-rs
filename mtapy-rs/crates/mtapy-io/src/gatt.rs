@@ -15,6 +15,7 @@
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
@@ -42,16 +43,31 @@ where
     v.into().try_into().expect("value -> variant")
 }
 
-/// DeviceInfo：真机实测为明文，无 `key` 字段。
-fn device_info_json(local_mac: &str) -> Vec<u8> {
-    let payload = format!("{{\"state\":0,\"mac\":\"{local_mac}\"}}");
-    info!("[CAP][GATT-READ][CHAR_STATUS] 手机读取状态 → 返回: {payload}");
+/// 加密接收的会话密钥：手机读 `CHAR_STATUS` 时在此生成临时 P-256 密钥对，
+/// 公钥写入 DeviceInfo.key；随后手机写 `CHAR_P2P` 时用留存的私钥解密。
+/// None = 未开启加密接收（明文模式）。
+pub type SessionSecret = Arc<Mutex<Option<p256::ecdh::EphemeralSecret>>>;
+
+/// DeviceInfo：默认明文（无 `key`）；开启加密接收时附带本端临时公钥 `key`。
+fn device_info_json(local_mac: &str, encrypt_receive: bool, secret: &SessionSecret) -> Vec<u8> {
+    let payload = if encrypt_receive {
+        let (sk, pk_b64) = crate::crypto::keypair();
+        if let Ok(mut guard) = secret.lock() {
+            *guard = Some(sk);
+        }
+        format!("{{\"state\":0,\"mac\":\"{local_mac}\",\"key\":\"{pk_b64}\"}}")
+    } else {
+        format!("{{\"state\":0,\"mac\":\"{local_mac}\"}}")
+    };
+    info!("[CAP][GATT-READ][CHAR_STATUS {CHAR_STATUS_UUID}] 手机读取状态 → 返回: {payload}");
     payload.into_bytes()
 }
 
 /// CHAR_STATUS（只读）。
 pub struct StatusCharacteristic {
     pub local_mac: String,
+    pub encrypt_receive: bool,
+    pub secret: SessionSecret,
 }
 
 #[zbus::interface(name = "org.bluez.GattCharacteristic1")]
@@ -73,13 +89,15 @@ impl StatusCharacteristic {
 
     #[zbus(name = "ReadValue")]
     fn read_value(&self, _options: HashMap<String, OwnedValue>) -> Vec<u8> {
-        device_info_json(&self.local_mac)
+        device_info_json(&self.local_mac, self.encrypt_receive, &self.secret)
     }
 }
 
 /// CHAR_P2P（只写）：手机下发 P2pInfo JSON。
 pub struct P2pCharacteristic {
     pub tx: UnboundedSender<Vec<u8>>,
+    /// 加密接收时用于解密的会话私钥（与 StatusCharacteristic 共享）。
+    pub secret: SessionSecret,
 }
 
 #[zbus::interface(name = "org.bluez.GattCharacteristic1")]
@@ -103,7 +121,10 @@ impl P2pCharacteristic {
     fn write_value(&self, value: Vec<u8>, options: HashMap<String, OwnedValue>) {
         // ===== [CAP] 采集点：CHAR_P2P 原始写入 =====
         // 这是手机下发的 P2pInfo，可能带前导字节、可能是密文、可能含未知字段。
-        info!("[CAP][GATT-WRITE][CHAR_P2P] ===== 收到 {} 字节 =====", value.len());
+        info!(
+            "[CAP][GATT-WRITE][CHAR_P2P {CHAR_P2P_UUID}] ===== 收到 {} 字节 =====",
+            value.len()
+        );
         info!("[CAP][GATT-WRITE][CHAR_P2P] 原始 HEX = {}", crate::capture::hex(&value));
         info!("[CAP][GATT-WRITE][CHAR_P2P] 原始 UTF-8(不可见字符→.) = {}", crate::capture::printable(&value));
         info!("[CAP][GATT-WRITE][CHAR_P2P] D-Bus options = {:?}", options.keys().collect::<Vec<_>>());
@@ -114,12 +135,24 @@ impl P2pCharacteristic {
         let text = &text_full[json_start..];
         info!("[CAP][GATT-WRITE][CHAR_P2P] 截出 JSON(从首个 '{{') = {text}");
 
-        // 解析所有字段（含未知字段）逐项展示
+        // 解析所有字段（含未知字段）逐项展示；带 key 时用留存的私钥解密。
+        let mut forward = value.clone();
         match serde_json::from_str::<serde_json::Value>(text) {
             Ok(v) => {
                 info!("[CAP][GATT-WRITE][CHAR_P2P] 全部字段(含未知):\n{}", json_fields(&v));
-                if v.get("key").and_then(|k| k.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
-                    info!("[CAP][GATT-WRITE][CHAR_P2P] ⚠ 带 key 字段 → 加密模式（接收端当前未实现解密，ssid/psk/mac 为密文）");
+                let has_key = v.get("key").and_then(|k| k.as_str()).map(|s| !s.is_empty()).unwrap_or(false);
+                if has_key {
+                    let sk = self.secret.lock().ok().and_then(|mut g| g.take());
+                    match sk {
+                        Some(sk) => match crate::crypto::decrypt_p2p_info(&v, sk) {
+                            Ok(plain) => {
+                                info!("[CAP][GATT-WRITE][CHAR_P2P] 加密模式 → 已解密 ssid/psk/mac");
+                                forward = serde_json::to_vec(&plain).unwrap_or(forward);
+                            }
+                            Err(e) => warn!("[CAP][GATT-WRITE][CHAR_P2P] 解密失败: {e:#}（转发原文）"),
+                        },
+                        None => warn!("[CAP][GATT-WRITE][CHAR_P2P] 带 key 但本端无会话私钥（未开启加密接收或手机未读 CHAR_STATUS）"),
+                    }
                 } else {
                     info!("[CAP][GATT-WRITE][CHAR_P2P] 无 key → 明文模式");
                 }
@@ -129,7 +162,7 @@ impl P2pCharacteristic {
             }
         }
 
-        if let Err(e) = self.tx.send(value) {
+        if let Err(e) = self.tx.send(forward) {
             warn!("转发 CHAR_P2P 失败: {e}");
         }
     }
@@ -198,8 +231,10 @@ impl GattGuard {
 pub async fn register_gatt(
     conn: &zbus::Connection,
     local_mac: &str,
+    encrypt_receive: bool,
 ) -> Result<(GattGuard, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>)> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let secret: SessionSecret = Arc::new(Mutex::new(None));
 
     // 1. 导出各对象
     let server = conn.object_server();
@@ -216,12 +251,14 @@ pub async fn register_gatt(
             path(CHAR_STATUS_PATH),
             StatusCharacteristic {
                 local_mac: local_mac.to_string(),
+                encrypt_receive,
+                secret: secret.clone(),
             },
         )
         .await
         .context("导出 CHAR_STATUS 失败")?;
     server
-        .at(path(CHAR_P2P_PATH), P2pCharacteristic { tx })
+        .at(path(CHAR_P2P_PATH), P2pCharacteristic { tx, secret })
         .await
         .context("导出 CHAR_P2P 失败")?;
 
@@ -234,7 +271,9 @@ pub async fn register_gatt(
         .call("RegisterApplication", &(path(APP_PATH), options))
         .await;
     match r {
-        Ok(()) => info!("GATT application 注册成功（service 00009955）"),
+        Ok(()) => info!(
+            "GATT application 注册成功（service {SERVICE_UUID} | CHAR_STATUS(读) {CHAR_STATUS_UUID} | CHAR_P2P(写) {CHAR_P2P_UUID}）"
+        ),
         Err(e) => {
             return Err(anyhow::anyhow!(
                 "RegisterApplication 失败: {e}（先 sudo systemctl restart bluetooth 再试）"

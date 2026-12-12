@@ -59,6 +59,29 @@ pub fn present(ui: &Rc<Ui>) {
     }
     group.add(&auto);
 
+    let encrypt = adw::SwitchRow::new();
+    encrypt.set_title("加密接收");
+    encrypt.set_subtitle("声明支持加密并对加密凭据解密；需重启服务生效（真机默认不加密）");
+    encrypt.set_active(ui.config.borrow().encrypt_receive);
+    {
+        let ui = ui.clone();
+        encrypt.connect_active_notify(move |row| {
+            let active = row.is_active();
+            if active == ui.config.borrow().encrypt_receive {
+                return;
+            }
+            ui.config.borrow_mut().encrypt_receive = active;
+            {
+                let cfg = ui.config.borrow();
+                if let Err(e) = crate::config::save(&cfg) {
+                    tracing::warn!("保存配置失败: {e}");
+                }
+            }
+            tracing::info!("[SETTINGS] 加密接收 = {active}（需重启服务生效）");
+        });
+    }
+    group.add(&encrypt);
+
     let dir_row = adw::ActionRow::new();
     dir_row.set_title("保存位置");
     dir_row.set_subtitle(&ui.config.borrow().download_dir);
@@ -174,7 +197,8 @@ pub fn present(ui: &Rc<Ui>) {
     brand_row.set_title("发送时声明的品牌");
     brand_row.set_subtitle(
         "本机不是互传联盟成员，默认声明为「未知品牌(00)」。\
-         选择其他品牌会让扫描端把你识别成对应厂商（品牌为自报字段，可伪造）。",
+         选择其他品牌会让扫描端把你识别成对应厂商（品牌为自报字段，可伪造）。\
+         修改后需重启服务生效。",
     );
     let choices = mtapy_core::brand::BRAND_CHOICES;
     let strings = gtk::StringList::new(&[]);
@@ -203,8 +227,9 @@ pub fn present(ui: &Rc<Ui>) {
                     tracing::warn!("保存配置失败: {e}");
                 }
             }
-            // 立即更新环境变量，下一次广播注册即生效（无需重启）。
-            std::env::set_var("MTA_ADV_BRAND", brand.to_string());
+            // 立即更新环境变量；广播已注册，需重启服务才会重新按新品牌注册。
+            // 注意：`parse_u8_env` 按十六进制解析，写入也必须用十六进制（与 MTA_ADV_FLAGS 一致）。
+            std::env::set_var("MTA_ADV_BRAND", format!("{brand:#04x}"));
             tracing::info!("[SETTINGS] 发送时声明品牌 = 0x{brand:02x} ({label})");
         });
     }

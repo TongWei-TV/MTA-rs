@@ -79,6 +79,37 @@ pub fn encrypt_p2p_info(
     Ok(out)
 }
 
+/// 用本端留存的临时私钥 + 帧里对端公钥做 ECDH，解密 P2pInfo 的 ssid/psk/mac。
+///
+/// - 无 `key` 字段：视为明文，原样返回；
+/// - 有 `key` 但本端没有对应私钥（未开启加密接收 / 密钥已失效）：返回错误，由调用方记录并跳过；
+/// - 解密后删除 `key` 字段，下游 wss 拿到的始终是明文 P2pInfo。
+pub fn decrypt_p2p_info(info: &Value, my_secret: EphemeralSecret) -> Result<Value> {
+    let Some(key_b64) = info.get("key").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+        return Ok(info.clone());
+    };
+    let peer = parse_public_key(key_b64)?;
+    let shared = my_secret.diffie_hellman(&peer);
+    let key: &[u8; 32] = shared.raw_secret_bytes().as_slice().try_into()
+        .map_err(|_| anyhow!("ECDH 共享密钥长度不是 32 字节"))?;
+
+    let mut out = info.clone();
+    for field in ["ssid", "psk", "mac"] {
+        let cipher = out
+            .get(field)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("加密 P2pInfo 缺少字段 {field}"))?;
+        let raw = B64.decode(cipher).with_context(|| format!("{field} 密文 base64 解码失败"))?;
+        let plain = aes_ctr(key, &raw);
+        let text = String::from_utf8(plain).with_context(|| format!("{field} 解密结果非 UTF-8"))?;
+        out[field] = json!(text);
+    }
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("key");
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,6 +142,29 @@ mod tests {
         assert_ne!(out["psk"], info["psk"]);
         assert_ne!(out["mac"], info["mac"]);
         assert!(out["key"].as_str().unwrap().len() > 40);
+    }
+
+    #[test]
+    fn decrypt_round_trips_encrypted_p2p_info() {
+        // 发送方用「接收方公钥」加密；接收方用自己的私钥解密。
+        let (receiver_secret, receiver_pub) = keypair();
+        let info = json!({"ssid": "DIRECT-AB", "psk": "12345678", "mac": "16:52:34:74:fb:23", "port": 46321});
+        let encrypted = encrypt_p2p_info(&info, Some(&receiver_pub)).unwrap();
+        assert_ne!(encrypted["ssid"], info["ssid"]);
+
+        let decrypted = decrypt_p2p_info(&encrypted, receiver_secret).unwrap();
+        assert_eq!(decrypted["ssid"], info["ssid"]);
+        assert_eq!(decrypted["psk"], info["psk"]);
+        assert_eq!(decrypted["mac"], info["mac"]);
+        assert_eq!(decrypted["port"], 46321);
+        assert!(decrypted.get("key").is_none());
+    }
+
+    #[test]
+    fn decrypt_plain_info_is_noop() {
+        let (secret, _) = keypair();
+        let info = json!({"ssid": "DIRECT-AB", "port": 1});
+        assert_eq!(decrypt_p2p_info(&info, secret).unwrap(), info);
     }
 
     #[test]

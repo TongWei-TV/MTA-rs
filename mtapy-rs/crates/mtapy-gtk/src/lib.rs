@@ -356,7 +356,8 @@ impl Ui {
     fn spawn_service(self: &Rc<Self>) {
         let cfg = self.config.borrow().clone();
         // 把设置里的品牌位传给广播层：主广播 ServiceData UUID 低字节 = adv_brand（默认 0 未知）。
-        std::env::set_var("MTA_ADV_BRAND", cfg.adv_brand.to_string());
+        // 注意：`parse_u8_env` 按十六进制解析，写入也必须用十六进制（与 MTA_ADV_FLAGS 一致）。
+        std::env::set_var("MTA_ADV_BRAND", format!("{:#04x}", cfg.adv_brand));
         tracing::info!(
             "[ADV] 本机声明品牌 = 0x{:02x}（{}）",
             cfg.adv_brand,
@@ -373,6 +374,7 @@ impl Ui {
             ServiceConfig {
                 download_dir: cfg.download_dir(),
                 auto_accept: cfg.auto_accept,
+                encrypt_receive: cfg.encrypt_receive,
                 device_name: self.device_display_name(),
             },
             self.events_tx.clone(),

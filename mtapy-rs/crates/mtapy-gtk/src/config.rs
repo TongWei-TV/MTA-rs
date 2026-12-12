@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     pub download_dir: String,
     pub auto_accept: bool,
+    /// 开启后 CHAR_STATUS 输出 P-256 公钥，并对收到带 key 的 P2pInfo 解密。
+    /// 真机默认不加密，关闭即可（当前真机未观察到主动加密的场景）。
+    pub encrypt_receive: bool,
     pub autostart: bool,
     /// 发送时手机显示的本机名称；空 = 自动读取系统设备名。
     pub device_name: String,
@@ -27,6 +30,7 @@ impl Default for Config {
         Self {
             download_dir: default_download_dir().to_string_lossy().to_string(),
             auto_accept: false,
+            encrypt_receive: false,
             autostart: autostart_enabled(),
             device_name: String::new(),
             ap_p2p_emulation: false,

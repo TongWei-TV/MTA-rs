@@ -62,6 +62,7 @@ async fn main() -> Result<()> {
         download_dir: PathBuf::from("received_files"),
         auto_accept: true, // 自动接收，避免用户交互打断采集
         device_name: mtapy_io::device_name().to_string(),
+        encrypt_receive: false,
     };
     println!("  自动接收: 开启（收到文件请求直接接受）");
     println!("  下载目录: received_files");
