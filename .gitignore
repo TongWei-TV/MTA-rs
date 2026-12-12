@@ -57,3 +57,5 @@ bt-pair-debug/capture.sh
 dsh-plugin-rtw88-p2p/
 # 配对排查临时分析材料（非项目工程文件，结论已归档到 docs/）
 /bt-pair-debug/
+# 图标调试预览图（已内嵌到代码中，无需入库）
+/docs/icon-preview/

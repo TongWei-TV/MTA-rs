@@ -677,7 +677,7 @@ cd mtapy-rs && ./install-user.sh
   `argbToRgba()` 与生成的 A,R,G,B 顺序一致。
 - `install-user.sh` 把应用图标装到
   `~/.local/share/icons/hicolor/scalable/apps/io.github.mtalinux.MtaReceive.svg`。
-- 预览：[docs/icon-preview](docs/icon-preview)。
+- 图标已内嵌到 `tray.rs` / GTK 资源中，早期预览图（`docs/icon-preview/`）已从仓库移除。
 - 单测：托盘 22/48 尺寸、蓝色/灰色中心像素各一条。
 
 ### 11.2 默认下载目录
