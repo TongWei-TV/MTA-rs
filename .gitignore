@@ -55,3 +55,5 @@ bt-pair-debug/*.pid
 bt-pair-debug/capture.sh
 # 外部 DSH 插件本体
 dsh-plugin-rtw88-p2p/
+# 配对排查临时分析材料（非项目工程文件，结论已归档到 docs/）
+/bt-pair-debug/
