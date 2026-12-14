@@ -22,8 +22,20 @@
 //!   即 `uuidHex[6..16)` 的 ASCII；
 //! - 两段首尾相接，拼成完整 UUID 前 16 位 hex。
 //!
-//! 本模块用 `uuid::Uuid::new_v4()` 生成（等价 `UUID.randomUUID()`），
-//! 并用 `OnceLock` 实现「进程内静态、重启换新」。
+//! # 本实现的 id 生命周期（与真机的刻意偏差）
+//!
+//! 真机 App 常驻，id 在「进程存活期」内恒定。桌面端 App 每次都是新进程，
+//! 若严格照搬，**每次启动 App 都会换一个手机没见过的 id**，而手机对陌生 id
+//! 首次可能零响应（见 §4.3 的 A/B 实证）。因此这里把 id 的作用域从
+//! 「App 进程」放宽到「本次开机」：
+//!
+//! - id = `SHA1(machine-id + ":" + boot_id)` 前 16 字节，并改写为合法的 UUID v4 位；
+//! - 同一开机内 App 反复重启 → id 不变；**电脑重启后自动换新**；
+//! - 取值来源：`/etc/machine-id`（或 `/var/lib/dbus/machine-id`）+
+//!   `/proc/sys/kernel/random/boot_id`（内核每次开机新生成，普通用户可读）；
+//! - 两者不可读时回退到 `Uuid::new_v4()`（等价 `UUID.randomUUID()`，进程级）。
+//!
+//! 仍用 `OnceLock` 保证进程内静态；`MTA_FORCE_DEVICE_ID` 优先级最高（调试用）。
 
 use std::sync::OnceLock;
 
@@ -31,6 +43,38 @@ use uuid::Uuid;
 
 /// 进程内静态设备 UUID，首次访问时生成（对齐 `i3.c.a()`）。
 static DEVICE_UUID: OnceLock<Uuid> = OnceLock::new();
+
+/// 由 `machine-id` + `boot_id` 派生 UUID：同一开机内恒定，重启换新。
+///
+/// 用 SHA1 取前 16 字节，并把 version/variant 位改写成 UUID v4 的合法形态，
+/// 使 `P2pInfo.id` 与真机捕获样本一样「看起来是 v4」。
+fn uuid_from_boot_scope(machine_id: &str, boot_id: &str) -> Uuid {
+    use sha1::{Digest, Sha1};
+    let mut h = Sha1::new();
+    h.update(machine_id.trim().as_bytes());
+    h.update(b":");
+    h.update(boot_id.trim().as_bytes());
+    let digest = h.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
+    Uuid::from_bytes(bytes)
+}
+
+/// 读取本机 `machine-id` + 内核 `boot_id`，派生「开机作用域」UUid。
+fn boot_scoped_uuid() -> Option<(Uuid, String)> {
+    let machine = std::fs::read_to_string("/etc/machine-id")
+        .or_else(|_| std::fs::read_to_string("/var/lib/dbus/machine-id"))
+        .ok()?;
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let machine = machine.trim();
+    let boot = boot.trim();
+    if machine.is_empty() || boot.is_empty() {
+        return None;
+    }
+    Some((uuid_from_boot_scope(machine, boot), boot.to_string()))
+}
 
 fn parse_hex_uuid(hex: &str) -> Option<Uuid> {
     let hex: String = hex
@@ -57,6 +101,15 @@ fn device_uuid() -> &'static Uuid {
                 return u;
             }
         }
+        if let Some((u, boot_id)) = boot_scoped_uuid() {
+            eprintln!(
+                "[DEVICE-ID] 使用开机作用域设备 id={} (boot_id={})",
+                &u.simple().to_string()[..16],
+                boot_id
+            );
+            return u;
+        }
+        eprintln!("[DEVICE-ID] 读不到 machine-id/boot_id，回退到进程级随机 id");
         Uuid::new_v4()
     })
 }
@@ -66,8 +119,8 @@ fn device_uuid() -> &'static Uuid {
 /// 真机抓包里 `P2pInfo.id` / WSS `senderId` 就是这个 16 字符值（不是完整 32 位 hex），
 /// 主广播 6B 取其前 6 字符、名字帧取第 7–16 字符；两者拼接正好等于本值。
 ///
-/// 进程内恒定，进程重启后换新（不持久化，对齐真机；手机对陌生 id 首次可能不响应，
-/// 发送端用「写凭据后 2s×5 零接入即重写/超时」的兜底规则覆盖，见 `service.rs`）。
+/// 作用域为「本次开机」：App 重启不变，电脑重启换新（见模块头说明）；手机对陌生 id
+/// 首次可能不响应，发送端另有「写凭据后 2s×5 零接入即重写/超时」兜底，见 `service.rs`。
 pub fn local_device_id() -> String {
     device_uuid().simple().to_string()[..16].to_string()
 }
@@ -119,6 +172,19 @@ mod tests {
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         // UUID v4 的第 13 位必须是 '4'
         assert_eq!(a.as_bytes()[12], b'4');
+    }
+
+    #[test]
+    fn boot_scope_is_deterministic_and_reboot_sensitive() {
+        let m = "19da3af293404142aed4f9f89fbed931";
+        let a = uuid_from_boot_scope(m, "85dba742-0dbc-4655-8ad1-50f361705a80");
+        let b = uuid_from_boot_scope(m, "85dba742-0dbc-4655-8ad1-50f361705a80");
+        let c = uuid_from_boot_scope(m, "00000000-0000-4000-8000-000000000000");
+        assert_eq!(a, b, "同一 machine-id + boot_id 必须恒定");
+        assert_ne!(a, c, "boot_id 变化（重启）必须换新 id");
+        let hex = a.simple().to_string();
+        assert_eq!(&hex[12..13], "4", "version 位改写为 v4");
+        assert!(matches!(hex.as_bytes()[16], b'8' | b'9' | b'a' | b'b'), "variant 位合法");
     }
 
     #[test]

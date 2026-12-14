@@ -90,6 +90,10 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+/// ZIP 通用标志位 bit 11：文件名为 UTF-8。手机端解压库严格按此位选字符集，
+/// 不置位时中文名会被按 CP437/GBK 解码成乱码（真机自发 ZIP 的 flags=0x0808 亦含此位）。
+const ZIP_FLAG_UTF8: u16 = 0x0800;
+
 /// 把文件打成 ZIP_STORED（不压缩），条目名 `{index}/{文件名}`。
 /// 与 mtapy 源码一致：接收方按 basename 落盘。
 pub fn zip_store(files: &[PathBuf]) -> Result<Vec<u8>> {
@@ -111,7 +115,7 @@ pub fn zip_store(files: &[PathBuf]) -> Result<Vec<u8>> {
         // local file header
         out.extend_from_slice(b"PK\x03\x04");
         out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&ZIP_FLAG_UTF8.to_le_bytes()); // flags: bit11 = 文件名为 UTF-8
         out.extend_from_slice(&0u16.to_le_bytes()); // method = stored
         out.extend_from_slice(&0u16.to_le_bytes()); // time
         out.extend_from_slice(&0u16.to_le_bytes()); // date
@@ -127,7 +131,7 @@ pub fn zip_store(files: &[PathBuf]) -> Result<Vec<u8>> {
         central.extend_from_slice(b"PK\x01\x02");
         central.extend_from_slice(&20u16.to_le_bytes()); // version made by
         central.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&ZIP_FLAG_UTF8.to_le_bytes()); // flags: 同上
         central.extend_from_slice(&0u16.to_le_bytes()); // method
         central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
@@ -665,6 +669,32 @@ mod tests {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let _ = std::fs::remove_file(&a);
         let _ = std::fs::remove_file(&b);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn zip_store_sets_utf8_flag_for_chinese_names() {
+        // tmp_file 会在 basename 前加 `mta-zip-<pid>-` 前缀；从磁盘实际名字取期望值。
+        let f = tmp_file("锤子手机图标包风格PDF图标生成.png", b"png-data");
+        let name = f.file_name().unwrap().to_string_lossy().to_string();
+        let zip = zip_store(&[f.clone()]).unwrap();
+        // local header 与 central directory 的 flags 都必须置 bit11。
+        assert_eq!(&zip[6..8], &ZIP_FLAG_UTF8.to_le_bytes());
+        let cd = zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        assert_eq!(&zip[cd + 8..cd + 10], &ZIP_FLAG_UTF8.to_le_bytes());
+
+        // Python zipfile 严格按 bit11 解码文件名：不置位会得到乱码。
+        let path = std::env::temp_dir().join(format!("mta-zip-utf8-{}.zip", std::process::id()));
+        std::fs::write(&path, &zip).unwrap();
+        let script = format!(
+            "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); print(z.namelist()[0])",
+        );
+        let out = std::process::Command::new("python3")
+            .arg("-c").arg(&script).arg(&path).output().unwrap();
+        let listed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(listed, format!("1/{name}"), "严格按 UTF-8 标志位解码应为中文名");
+        let _ = std::fs::remove_file(&f);
         let _ = std::fs::remove_file(&path);
     }
 
