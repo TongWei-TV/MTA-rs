@@ -1499,6 +1499,7 @@ dependencies = [
  "dbus",
  "dbus-crossroads",
  "futures-util",
+ "libc",
  "mtapy-core",
  "p256",
  "rcgen",
@@ -1511,6 +1512,18 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zbus",
+]
+
+[[package]]
+name = "mtapy-p2p-helper"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
  "zbus",
 ]
 

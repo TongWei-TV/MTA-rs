@@ -27,6 +27,11 @@ pub const APP_NAME: &str = "MTA 互传";
 pub fn run() -> glib::ExitCode {
     init_tracing();
 
+    // 把网络能力提升到 ambient set：P2P GO 要 spawn `ip` / `dnsmasq` 子进程，
+    // 文件能力不跨 execve，只有 ambient 能被非特权子进程继承。
+    // 未授予文件能力时此调用无害（只是打日志）。
+    mtapy_io::p2p_go::raise_ambient_caps();
+
     // 默认静默启动：接收服务在托盘/后台运行，不弹设置窗口。
     // --settings  显式打开设置；--hidden 保留兼容（等同默认行为）。
     let show_settings = std::env::args().any(|a| a == "--settings");
@@ -189,9 +194,20 @@ impl Ui {
         {
             let app = app.downgrade();
             let status_tx = send_status_tx.clone();
+            // 同一时间只允许一个发送任务：旧任务若卡在 BLE 连接，它的失败事件
+            // 会在几分钟后冒出来覆盖新任务的状态（真机踩过：显示"发送失败"
+            // 但新任务其实正在传输）。用 busy 标记串行化，事件通道也就不会串。
+            let busy = Rc::new(Cell::new(false));
             glib::spawn_future_local(async move {
                 while let Ok(intent) = send_rx.recv().await {
                     let Some(app) = app.upgrade() else { break };
+                    if busy.get() {
+                        let _ = status_tx.try_send(
+                            "已有发送任务进行中，请等待当前任务结束（或点「取消发送」）".into(),
+                        );
+                        continue;
+                    }
+                    busy.set(true);
                     tracing::info!(
                         "[SEND] 开始发送: {} -> {} ({} 个文件)",
                         intent.device.name,
@@ -204,6 +220,8 @@ impl Ui {
                             device: intent.device.clone(),
                             files: intent.files.clone(),
                             sender_name: intent.sender_name.clone(),
+                            ap_p2p_emulation: intent.ap_p2p_emulation,
+                            cancel: intent.cancel.clone(),
                         },
                         ev_tx,
                     );
@@ -211,23 +229,37 @@ impl Ui {
                     let ui_app = app.clone();
                     let device_name = intent.device.name.clone();
                     let status_tx = status_tx.clone();
+                    let busy = busy.clone();
                     glib::spawn_future_local(async move {
                         let mut last_pct = 0u8;
                         while let Ok(ev) = ev_rx.recv().await {
                             match ev {
-                                mtapy_sender::Event::Preparing { device } => {
-                                    // 明确标注：本机用的是普通 AP 近似 P2P GO，不是真实 P2P。
-                                    let _ = status_tx.try_send(format!(
-                                        "正在用「普通 AP 近似 P2P GO」创建热点，等待 {device} 加入…\n\
-                                         （非真实 Wi-Fi Direct，手机端可能拒绝连接）"
-                                    ));
+                                mtapy_sender::Event::Preparing { device, mode } => {
+                                    let text = if mode.is_emulation() {
+                                        format!(
+                                            "正在用「普通 AP 近似 P2P GO」创建热点，等待 {device} 加入…\n\
+                                             （非真实 Wi-Fi Direct，手机端可能拒绝连接）"
+                                        )
+                                    } else {
+                                        format!(
+                                            "正在建立 Wi-Fi Direct（P2P GO），等待 {device} 加入…"
+                                        )
+                                    };
+                                    let _ = status_tx.try_send(text);
                                 }
-                                mtapy_sender::Event::WaitingReceiver { port, ip, ssid, psk } => {
-                                    let _ = status_tx.try_send(format!(
-                                        "凭据已写入：WiFi {ssid} 密码 {psk}，等待手机连接 {ip}:{port}…\n\n\
-                                         ⚠ 当前为普通 AP 近似 P2P GO（非真实 Wi-Fi Direct）。\
-                                         若手机提示无法加入热点或不发起传输，属该方案已知限制。"
-                                    ));
+                                mtapy_sender::Event::WaitingReceiver { port, ip, ssid, psk, mode } => {
+                                    let text = if mode.is_emulation() {
+                                        format!(
+                                            "凭据已写入：WiFi {ssid} 密码 {psk}，等待手机连接 {ip}:{port}…\n\n\
+                                             ⚠ 当前为普通 AP 近似 P2P GO（非真实 Wi-Fi Direct）。\
+                                             若手机提示无法加入热点或不发起传输，属该方案已知限制。"
+                                        )
+                                    } else {
+                                        format!(
+                                            "凭据已写入：WiFi {ssid} 密码 {psk}，等待手机连接 {ip}:{port}…"
+                                        )
+                                    };
+                                    let _ = status_tx.try_send(text);
                                 }
                                 mtapy_sender::Event::RequestSent => {
                                     let _ = status_tx.try_send("已发送传输请求，等待手机下载…".into());
@@ -250,6 +282,13 @@ impl Ui {
                                     let _ = status_tx.try_send(format!("✗ 对端拒绝: {reason}"));
                                     notify::send_failed(&ui_app, &format!("对端拒绝: {reason}"));
                                 }
+                                mtapy_sender::Event::Incomplete => {
+                                    let _ = status_tx.try_send("✗ 对端报告文件未收齐".into());
+                                    notify::send_failed(&ui_app, "对方未收齐文件");
+                                }
+                                mtapy_sender::Event::Cancelled => {
+                                    let _ = status_tx.try_send("已取消发送（已通知对端）".into());
+                                }
                                 mtapy_sender::Event::Failed { reason } => {
                                     let _ = status_tx.try_send(format!("✗ 发送失败: {reason}"));
                                     notify::send_failed(&ui_app, &reason);
@@ -257,6 +296,8 @@ impl Ui {
                                 mtapy_sender::Event::Finished => {}
                             }
                         }
+                        // 事件通道关闭（任务线程结束）→ 释放发送权。
+                        busy.set(false);
                     });
                 }
             });

@@ -32,15 +32,44 @@ use uuid::Uuid;
 /// 进程内静态设备 UUID，首次访问时生成（对齐 `i3.c.a()`）。
 static DEVICE_UUID: OnceLock<Uuid> = OnceLock::new();
 
-fn device_uuid() -> &'static Uuid {
-    DEVICE_UUID.get_or_init(Uuid::new_v4)
+fn parse_hex_uuid(hex: &str) -> Option<Uuid> {
+    let hex: String = hex
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if hex.len() < 16 {
+        return None;
+    }
+    Uuid::parse_str(&format!("{}{}", &hex[..16], "0".repeat(16))).ok()
 }
 
-/// 本机设备 ID：UUID 去掉 `-` 后的 32 位 hex 字符串（小写）。
+fn device_uuid() -> &'static Uuid {
+    DEVICE_UUID.get_or_init(|| {
+        // 调试开关：`MTA_FORCE_DEVICE_ID=<16 位 hex>` 固定设备 id，
+        // 仅用于排查“手机是否因 id 变化而不接受连接”，不设置时对齐真机。
+        if let Ok(v) = std::env::var("MTA_FORCE_DEVICE_ID") {
+            if let Some(u) = parse_hex_uuid(&v) {
+                eprintln!(
+                    "[DEVICE-ID] 使用 MTA_FORCE_DEVICE_ID 强制设备 id={}",
+                    &u.simple().to_string()[..16]
+                );
+                return u;
+            }
+        }
+        Uuid::new_v4()
+    })
+}
+
+/// 本机设备 ID：UUID 去掉 `-` 后**前 16 个 hex 字符**（小写），例如 `c67802bf15cf42e0`。
 ///
-/// 进程内恒定，进程重启后换新（不持久化，对齐真机）。
+/// 真机抓包里 `P2pInfo.id` / WSS `senderId` 就是这个 16 字符值（不是完整 32 位 hex），
+/// 主广播 6B 取其前 6 字符、名字帧取第 7–16 字符；两者拼接正好等于本值。
+///
+/// 进程内恒定，进程重启后换新（不持久化，对齐真机；手机对陌生 id 首次可能不响应，
+/// 发送端用「写凭据后 2s×5 零接入即重写/超时」的兜底规则覆盖，见 `service.rs`）。
 pub fn local_device_id() -> String {
-    device_uuid().simple().to_string()
+    device_uuid().simple().to_string()[..16].to_string()
 }
 
 /// 主广播 6B value：UUID hex 的前 6 个字符的 ASCII。
@@ -86,7 +115,7 @@ mod tests {
     fn local_id_is_process_static_and_uuid_hex() {
         let a = local_device_id();
         assert_eq!(a, local_device_id(), "进程内应恒定");
-        assert_eq!(a.len(), 32, "UUID 去掉 '-' 后是 32 位 hex");
+        assert_eq!(a.len(), 16, "设备级 id 是 UUID hex 的前 16 字符");
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         // UUID v4 的第 13 位必须是 '4'
         assert_eq!(a.as_bytes()[12], b'4');

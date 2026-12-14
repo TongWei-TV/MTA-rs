@@ -70,10 +70,16 @@ pub fn json_fields(value: &serde_json::Value) -> String {
         None => return format!("(非对象: {value})"),
     };
     let known = [
+        // P2pInfo / DeviceInfo
         "id", "mac", "port", "freq", "ssid", "psk", "key", "state",
-        "taskId", "senderId", "senderName", "fileName", "fileCount",
-        "totalSize", "mimeType", "type", "reason", "version", "versions",
-        "threadLimit", "catShare", "catShareText", "file", "thumbnail",
+        // SendRequest：协议线上同时存在 snake_case 与 camelCase，都要认
+        "task_id", "taskId", "sender_id", "senderId", "sender_name",
+        "senderName", "file_name", "fileName", "file_count", "fileCount",
+        "total_size", "totalSize", "mime_type", "mimeType",
+        // status / version
+        "type", "reason", "version", "versions", "threadLimit",
+        // 扩展
+        "catShare", "catShareText", "file", "thumbnail",
     ];
     let mut lines = Vec::new();
     for k in known {

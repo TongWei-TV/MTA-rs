@@ -6,6 +6,17 @@
 use crate::protocol::{ack, parse_msg, status_of, version_action, Msg, SendRequest};
 use crate::{PROTOCOL_VERSION, STATUS_OK};
 
+/// 帧序号：APK 里 `TransferFrame.s()` 的静态自增 `(e+1) % 10000`，1–9999 循环。
+///
+/// 跨会话保持自增，与真机一致；它不是 JSON 里的业务任务 ID。
+static FRAME_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn next_frame_id() -> u32 {
+    let n = FRAME_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let id = n % 10000;
+    if id == 0 { 1 } else { id }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Initial,
@@ -15,12 +26,17 @@ pub enum State {
     Transferring,
     Completed,
     Rejected,
+    /// 传输结束但文件未收齐（type=2，不是错误码）。
+    Incomplete,
     Failed,
 }
 
 impl State {
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Rejected | Self::Failed)
+        matches!(
+            self,
+            Self::Completed | Self::Rejected | Self::Incomplete | Self::Failed
+        )
     }
 }
 
@@ -60,9 +76,9 @@ impl SenderProtocol {
     pub fn new() -> Self {
         Self {
             state: State::Initial,
-            msg_id: 0,
+            msg_id: next_frame_id(),
             request: None,
-            status_id: 99,
+            status_id: next_frame_id(),
         }
     }
 
@@ -84,10 +100,8 @@ impl SenderProtocol {
         if self.state != State::SentVersion {
             return Step::Ignore;
         }
-        let id = {
-            self.msg_id += 1;
-            self.msg_id
-        };
+        let id = next_frame_id();
+        self.msg_id = id;
         let raw = crate::protocol::send_request_action(id, &req);
         self.request = Some(req);
         self.state = State::SentRequest;
@@ -130,12 +144,15 @@ impl SenderProtocol {
             }
             (_, "action", "status") => {
                 let (type_, reason) = status_of(msg).unwrap_or((STATUS_OK, String::new()));
-                let next = if type_ == STATUS_OK {
-                    State::Completed
+                let (next, reason) = if type_ == STATUS_OK {
+                    (State::Completed, reason)
+                } else if type_ == 2 {
+                    // type=2 不是错误码：传输结束但文件数没收齐，无 reason 键。
+                    (State::Incomplete, "对方未收齐文件".to_string())
                 } else if type_ == 3 {
-                    State::Rejected
+                    (State::Rejected, reason)
                 } else {
-                    State::Failed
+                    (State::Failed, reason)
                 };
                 self.state = next;
                 Step::Done {
@@ -160,7 +177,7 @@ impl SenderProtocol {
     ///
     /// `type=1/2` 按拆包规则不写 reason 键，传 `None`；`type=3` 传 `Some(reason)`。
     pub fn make_status(&mut self, task_id: &str, type_: u8, reason: Option<&str>) -> String {
-        self.status_id += 1;
+        self.status_id = next_frame_id();
         crate::protocol::status_msg_typed(self.status_id, task_id, type_, reason)
     }
 
@@ -195,23 +212,26 @@ mod tests {
     #[test]
     fn walks_happy_path() {
         let mut p = SenderProtocol::new();
+        let Step::SendVersion { id, raw } = p.start() else {
+            panic!("expected version")
+        };
+        assert!((1..=9999).contains(&id));
+        assert_eq!(raw, version_action(id));
         assert_eq!(
-            p.start(),
-            Step::SendVersion {
-                id: 0,
-                raw: version_action(0)
-            }
-        );
-        assert_eq!(
-            p.on_msg("ack:0:versionNegotiation?{\"version\":1,\"threadLimit\":5}"),
+            p.on_msg(&format!(
+                "ack:{id}:versionNegotiation?{{\"version\":1,\"threadLimit\":5}}"
+            )),
             Step::ReadyForRequest
         );
         let Step::SendRequest { id, raw } = p.send_request(request()) else {
             panic!("expected send request")
         };
-        assert_eq!(id, 1);
+        assert!((1..=9999).contains(&id));
         assert!(parse_msg(&raw).unwrap().payload.is_some());
-        assert_eq!(p.on_msg("ack:1:sendRequest"), Step::WaitForDownload);
+        assert_eq!(
+            p.on_msg(&format!("ack:{id}:sendRequest")),
+            Step::WaitForDownload
+        );
         assert_eq!(p.state, State::WaitingDownload);
         assert_eq!(
             p.on_msg(r#"action:101:status?{"taskId":"t1","type":1,"reason":"ok"}"#),
@@ -226,10 +246,14 @@ mod tests {
     #[test]
     fn rejection_is_terminal() {
         let mut p = SenderProtocol::new();
-        p.start();
-        p.on_msg("ack:0:versionNegotiation?{\"version\":1}");
-        p.send_request(request());
-        p.on_msg("ack:1:sendRequest");
+        let Step::SendVersion { id, .. } = p.start() else {
+            panic!("expected version")
+        };
+        p.on_msg(&format!("ack:{id}:versionNegotiation?{{\"version\":1}}"));
+        let Step::SendRequest { id, .. } = p.send_request(request()) else {
+            panic!("expected request")
+        };
+        p.on_msg(&format!("ack:{id}:sendRequest"));
         assert_eq!(
             p.on_msg(r#"action:101:status?{"taskId":"t1","type":3,"reason":"user refuse"}"#),
             Step::Done {
@@ -241,10 +265,33 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_type2_is_terminal_and_not_an_error() {
+        let mut p = SenderProtocol::new();
+        let Step::SendVersion { id, .. } = p.start() else {
+            panic!("expected version")
+        };
+        p.on_msg(&format!("ack:{id}:versionNegotiation?{{\"version\":1}}"));
+        let Step::SendRequest { id, .. } = p.send_request(request()) else {
+            panic!("expected request")
+        };
+        p.on_msg(&format!("ack:{id}:sendRequest"));
+        assert_eq!(
+            p.on_msg(r#"action:101:status?{"taskId":"t1","type":2}"#),
+            Step::Done {
+                state: State::Incomplete,
+                reason: "对方未收齐文件".into()
+            }
+        );
+        assert!(p.state.is_terminal());
+    }
+
+    #[test]
     fn unknown_action_is_acked_without_state_change() {
         let mut p = SenderProtocol::new();
-        p.start();
-        p.on_msg("ack:0:versionNegotiation?{\"version\":1}");
+        let Step::SendVersion { id, .. } = p.start() else {
+            panic!("expected version")
+        };
+        p.on_msg(&format!("ack:{id}:versionNegotiation?{{\"version\":1}}"));
         assert_eq!(
             p.on_msg("action:7:ping"),
             Step::AckUnknown {

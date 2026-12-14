@@ -14,6 +14,7 @@ dbus.workspace = true
 dbus-crossroads.workspace = true
 zbus.workspace = true
 anyhow.workspace = true
+libc = "0.2"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 serde.workspace = true

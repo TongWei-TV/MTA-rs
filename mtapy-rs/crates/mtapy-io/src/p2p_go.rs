@@ -1,14 +1,16 @@
-//! WiFi 建网（发送方角色）：用 NetworkManager 开热点 AP，凭据同时服务 P2P GO 路径。
+//! WiFi 建网（发送方角色）：优先真实 Wi-Fi Direct GO，回退普通 AP。
 //!
-//! 发送方用普通 AP（WPA2-AP）近似 P2P GO：手机收到 BLE 写入的 P2pInfo 后按
-//! SSID/PSK 连接本热点，再连本机 WSS。凭据（SSID/PSK/ID/freq）持久化在
-//! `p2p_group.json`，P2P GO 与近似 AP 两条路径共用。
+//! - 网卡支持 P2P：用 wpa_supplicant 建 autonomous P2P GO，读取实际 SSID/BSSID/PSK，
+//!   配置 `192.168.49.1/24` 并启动 dnsmasq DHCP；
+//! - 网卡不支持且用户显式允许：用 NetworkManager 热点 AP 近似 P2P GO。
+//!
+//! 凭据（SSID/PSK/ID/freq）持久化在 `p2p_group.json`，两条路径共用。
 //!
 //! 频段选择：优先 5GHz（依据 `iw list` 实际能力、排除 DFS/disabled），
 //! 不支持 5GHz 时回退 2.4GHz ch1；`MTA_P2P_CHANNEL` 可显式覆盖。
 //!
-//! 顺序（见 PROGRESS §18.15）：prepare(只生成凭据) → activate(起热点) →
-//! 等 3s 芯片稳定 → BLE 写凭据 → WSS。这样手机收到凭据时热点已存在。
+//! 顺序（见 PROGRESS §18.15）：prepare/建组 → 等芯片稳定 → BLE 写凭据 → WSS。
+//! 这样手机收到凭据时热点/组已存在。
 
 use anyhow::{anyhow, Context};
 use mtapy_core::{device_name, system_device_name};
@@ -17,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::process::Command;
-use tracing::info;
+use tracing::{info, warn};
 
 /// 建网结果：给手机写的凭据。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +42,77 @@ const AP_CONNECTION: &str = "mta-linux-ap";
 /// 上次被临时关闭 autoconnect 的 WiFi 连接（stop_group 时恢复）。
 static DISABLED_WIFI: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static AP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// 发送数据面使用的建网方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendLinkMode {
+    /// 标准 Wi-Fi Direct（P2P GO）。
+    P2pGo,
+    /// 本机不支持 P2P 时，经用户显式允许后用普通 AP 近似 P2P GO。
+    ApEmulation,
+}
+
+impl SendLinkMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::P2pGo => "Wi-Fi Direct (P2P GO)",
+            Self::ApEmulation => "普通 AP 近似 P2P GO",
+        }
+    }
+
+    pub fn is_emulation(self) -> bool {
+        matches!(self, Self::ApEmulation)
+    }
+}
+
+/// 本机无线网卡的 P2P 能力。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct P2pCapability {
+    pub ifname: Option<String>,
+    /// `Some(true)` = 硬件/驱动声明支持 P2P；`Some(false)` = 明确不支持；
+    /// `None` = 无法探测（没有 `iw` 或没有无线网卡）。
+    pub supports_p2p: Option<bool>,
+    /// 当前进程是否有权配置组接口（root 或 CAP_NET_ADMIN）。
+    /// 真 P2P GO 需要 `ip link set up` / 配地址 / dnsmasq，没有权限时提前判定不可用。
+    pub can_configure_network: bool,
+}
+
+impl P2pCapability {
+    /// 是否可以使用真正的 P2P GO（硬件支持 + 有网络配置权限）。
+    pub fn can_use_p2p(&self) -> bool {
+        self.supports_p2p == Some(true) && self.can_configure_network
+    }
+
+    /// 不支持/未知 P2P 时，用户必须显式开启「用普通 AP 冒充」才能继续。
+    pub fn requires_ap_emulation(&self) -> bool {
+        !self.can_use_p2p()
+    }
+
+    pub fn ifname_or_unknown(&self) -> &str {
+        self.ifname.as_deref().unwrap_or("无线网卡")
+    }
+
+    /// 面板/服务共用的用户可读说明。
+    pub fn unsupported_message(&self) -> String {
+        match (&self.ifname, self.supports_p2p) {
+            (Some(ifname), Some(false)) => format!(
+                "无线网卡 {ifname} 不支持 Wi-Fi Direct（P2P）模式，无法按标准流程发送文件。\n\n\
+                 本机当前只能使用普通 AP 近似 P2P GO，而这并非真实 P2P 网络，\
+                 手机端可能拒绝连接或无法识别。"
+            ),
+            (Some(ifname), None) => format!(
+                "无法探测无线网卡 {ifname} 的 P2P 能力（缺少 iw 或驱动未报告模式）。\n\n\
+                 为避免误导，默认不按标准 P2P 流程发送。"
+            ),
+            (Some(ifname), Some(true)) if !self.can_configure_network => format!(
+                "无线网卡 {ifname} 支持 Wi-Fi Direct，但当前进程没有网络配置权限（root 或 CAP_NET_ADMIN）。\n\n\
+                 真 P2P GO 需要拉起组接口、配置 192.168.49.1/24 并启动 DHCP，\
+                 普通用户权限下无法完成。"
+            ),
+            _ => "没有找到可用的无线网卡，无法发送文件。".to_string(),
+        }
+    }
+}
 
 /// 显式指定的 P2P 信道（`MTA_P2P_CHANNEL`）。
 ///
@@ -148,12 +221,210 @@ pub fn freq_to_channel(freq: u32) -> u32 {
     }
 }
 
-/// 不支持 P2P 时的用户可读错误（保留给测试/提示，生产流程不再用它阻断）。
+/// 不支持 P2P 时的用户可读错误（保留给测试/提示）。
 pub fn unsupported_message(ifname: &str) -> String {
-    format!("无线网卡 {ifname} 不支持 WiFi P2P 模式，将使用热点 AP 模式近似 P2P GO 发送。")
+    format!(
+        "无线网卡 {ifname} 不支持 Wi-Fi Direct（P2P）模式。\n\n\
+         请改用支持 P2P 的无线网卡，或在设置中显式开启「用普通 AP 冒充 Wi-Fi Direct GO」。"
+    )
 }
 
-/// 检查网卡是否支持 P2P 模式（仅诊断用，发送流程不再依赖它）。
+/// 探测本机用于发送的无线网卡。
+///
+/// 依次尝试：`MTA_WIFI_IFNAME` 显式指定 → 支持 P2P 的无线网卡 → 第一块无线网卡。
+/// 排除 `p2p-*` 组接口和 `p2p-dev-*` 控制接口，避免把它们当成物理网卡。
+pub fn detect_wireless_ifname() -> Option<String> {
+    if let Ok(name) = std::env::var("MTA_WIFI_IFNAME") {
+        let name = name.trim();
+        if !name.is_empty() {
+            return Some(name.to_string());
+        }
+    }
+
+    let mut candidates = Vec::new();
+    let entries = std::fs::read_dir("/sys/class/net").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == "lo" || name.starts_with("p2p") {
+            continue;
+        }
+        let path = entry.path();
+        if path.join("wireless").exists() || path.join("phy80211").exists() {
+            candidates.push(name);
+        }
+    }
+    candidates.sort();
+    candidates
+        .iter()
+        .find(|name| supports_p2p(name) == Some(true))
+        .cloned()
+        .or_else(|| candidates.into_iter().next())
+}
+
+// Linux capability 常量
+const PR_CAP_AMBIENT: i32 = 47;
+const PR_CAP_AMBIENT_RAISE: u64 = 2;
+const CAP_NET_ADMIN: u64 = 12;
+const CAP_NET_BIND_SERVICE: u64 = 10;
+const CAP_NET_RAW: u64 = 13;
+
+extern "C" {
+    fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CapHeader {
+    version: u32,
+    pid: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+/// 把 permitted 中指定的能力复制到 inheritable。
+/// capset 规则允许 new_inheritable 是 old_inheritable | old_permitted 的子集。
+fn set_inheritable_from_permitted(caps: &[u64]) {
+    const V3: u32 = 0x2008_0522;
+    let mut hdr = CapHeader { version: V3, pid: 0 };
+    let mut data = [CapData::default(); 2];
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_capget,
+            &mut hdr as *mut CapHeader,
+            data.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        info!("[P2P] capget 失败 errno={}", std::io::Error::last_os_error());
+        return;
+    }
+    for &cap in caps {
+        let idx = (cap / 32) as usize;
+        let bit = 1u32 << (cap % 32);
+        if data[idx].permitted & bit != 0 {
+            data[idx].inheritable |= bit;
+        }
+    }
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_capset,
+            &hdr as *const CapHeader,
+            data.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        info!(
+            "[P2P] capset(inheritable) 失败 errno={}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+/// 把网络能力提升到 ambient set，让 spawn 出的子进程继承。
+///
+/// 文件能力（`cap_net_admin,cap_net_bind_service,cap_net_raw+eip`）只作用于
+/// 当前进程；`ip link` / `dnsmasq` 是 fork+exec 的子进程，默认拿不到能力。
+/// ambient 是唯一能跨 execve 传给非特权子进程的集合，前提是当前进程
+/// permitted + inheritable 都含该能力（+eip 满足）。
+pub fn raise_ambient_caps() {
+    // 文件能力只作用于 exec 后的进程，且不会填充进程的 inheritable set。
+    // 先把 permitted 里的网络能力复制到 inheritable（capset 允许），
+    // 之后 prctl ambient raise 才能成功，spawn 出的 ip/dnsmasq 才会继承。
+    set_inheritable_from_permitted(&[CAP_NET_ADMIN, CAP_NET_BIND_SERVICE, CAP_NET_RAW]);
+
+    for cap in [CAP_NET_ADMIN, CAP_NET_BIND_SERVICE, CAP_NET_RAW] {
+        let rc = unsafe { prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, cap, 0, 0) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(0);
+            if cap == CAP_NET_ADMIN {
+                warn!(
+                    "[P2P] ambient 提升失败 errno={err}：文件能力缺少 inheritable（+i）。\
+                     请在真实终端执行：sudo setcap cap_net_admin,cap_net_bind_service,cap_net_raw+eip ~/.local/bin/mta-linux \
+                     然后完全退出应用重新启动。当前 ip/dnsmasq 子进程将无法获得网络权限。"
+                );
+            } else {
+                info!(
+                    "[P2P] ambient 能力 {cap} 提升失败 errno={err}（未授予文件能力时属正常）"
+                );
+            }
+        } else {
+            info!("[P2P] ambient 能力 {cap} 已提升，子进程可继承");
+        }
+    }
+}
+
+/// 当前进程是否能配置网络接口：root 或 CAP_NET_ADMIN（capability bit 12）。
+fn has_net_admin() -> bool {
+    let caps = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("CapEff:"))
+                .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+        });
+    let permitted = libc_geteuid() == 0 || caps.map(|c| c & (1u64 << 12) != 0).unwrap_or(false);
+    info!(
+        "[P2P] 权限诊断: uid={} CapEff={:016x} cap_net_admin={}",
+        libc_geteuid(),
+        caps.unwrap_or(0),
+        permitted
+    );
+    permitted
+}
+
+/// 避免为一次 euid 判断引入 libc 依赖；直接调用系统 `id -u` 太慢，
+/// 用 `std::os::unix` 没有 euid，因此这里用 `/proc/self/status` 的 `Uid:` 行兜底。
+fn libc_geteuid() -> u32 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|v| v.split_whitespace().nth(1))
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(1)
+}
+
+/// 探测本机发送能力：无线网卡 + 是否支持 P2P。
+pub fn capability() -> P2pCapability {
+    match detect_wireless_ifname() {
+        Some(ifname) => {
+            let supports_p2p = supports_p2p(&ifname);
+            info!(
+                "[P2P] 发送网卡 {ifname}：P2P 支持 = {:?}",
+                supports_p2p
+            );
+            P2pCapability {
+                ifname: Some(ifname),
+                supports_p2p,
+                can_configure_network: has_net_admin(),
+            }
+        }
+        None => {
+            info!("[P2P] 未找到无线网卡");
+            P2pCapability {
+                ifname: None,
+                supports_p2p: None,
+                can_configure_network: false,
+            }
+        }
+    }
+}
+
+/// 检查网卡是否支持 P2P 模式。
+///
+/// 只看 `iw list` 的 "Supported interface modes" 段；下游驱动可能报告
+/// `P2P-GO` / `P2P-client`（而不是字面 `p2p`），两者都算支持。
+/// 软件段的 `start_p2p_device` 不算硬件 P2P 支持。
 pub fn supports_p2p(_ifname: &str) -> Option<bool> {
     let mut output = None;
     for p in ["iw", "/usr/sbin/iw", "/sbin/iw"] {
@@ -183,7 +454,12 @@ fn parse_iw_modes(text: &str) -> Option<bool> {
             continue;
         }
         found = true;
-        if t.trim_start_matches('*').trim() == "p2p" {
+        let mode = t.trim_start_matches('*').trim();
+        // 下游 rtw88 驱动报告 P2P-GO / P2P-client；主线驱动可能只报 p2p。
+        if mode.eq_ignore_ascii_case("p2p")
+            || mode.eq_ignore_ascii_case("p2p-go")
+            || mode.eq_ignore_ascii_case("p2p-client")
+        {
             return Some(true);
         }
     }
@@ -214,9 +490,11 @@ async fn cli(args: &[&str], timeout: Duration) -> anyhow::Result<String> {
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() || text.eq_ignore_ascii_case("FAIL") {
         return Err(anyhow!(
-            "wpa_cli {} 失败: {}",
+            "wpa_cli {} 失败: stderr={} stdout={} exit={}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&out.stderr).trim(),
+            text,
+            out.status
         ));
     }
     Ok(text)
@@ -295,10 +573,10 @@ pub async fn prepare_group(ifname: &str) -> GroupInfo {
 
     if let Some(stored) = crate::p2p_group::load() {
         // 硬件变化保护：换了网卡（物理 MAC 变了）时旧分组凭据失效，重新生成。
-        if stored.bssid != mac && mac != "00:00:00:00:00:00" {
+        if stored.nic.mac != mac && mac != "00:00:00:00:00:00" {
             info!(
                 "[P2P-GROUP] 物理 MAC 变化（{} → {}），丢弃旧分组并重建",
-                stored.bssid, mac
+                stored.nic.mac, mac
             );
             let _ = std::fs::remove_file(crate::p2p_group::group_file());
         } else if !stored.ssid.ends_with(&format!("-{short_name}")) {
@@ -349,8 +627,8 @@ pub async fn prepare_group(ifname: &str) -> GroupInfo {
                     (f, "capability")
                 }
             };
-            // 分组 id 统一为物理 MAC 衍生的设备 ID；与旧记录不一致时回写，
-            // 保证重建分组（SSID/PSK 变）时 id 依然稳定。
+            // 分组 id 统一为物理 MAC 衍生的设备 ID；与旧记录不一致时回写。
+            // PSK 不持久化：每次发送随机生成，这里仅为本地 AP 路径生成临时值。
             if stored.id != device_id {
                 let mut updated = stored.clone();
                 updated.id = device_id.clone();
@@ -362,15 +640,15 @@ pub async fn prepare_group(ifname: &str) -> GroupInfo {
             let group = GroupInfo {
                 id: device_id,
                 ssid: stored.ssid,
-                psk: stored.psk,
-                mac: stored.bssid,
+                psk: random_psk(),
+                mac: stored.nic.mac,
                 ip: "10.42.0.1".into(),
                 ifname: ifname.to_string(),
                 freq: stored_freq,
             };
             info!(
-                "[P2P-GROUP] 复用已保存的分组: id={} ssid={} psk={} bssid={} freq={}MHz（来源: {freq_source}）",
-                group.id, group.ssid, group.psk, group.mac, group.freq
+                "[P2P-GROUP] 复用已保存的分组: id={} ssid={} bssid={} freq={}MHz（来源: {freq_source}，PSK 本次随机）",
+                group.id, group.ssid, group.mac, group.freq
             );
             return group;
         }
@@ -385,11 +663,13 @@ pub async fn prepare_group(ifname: &str) -> GroupInfo {
     let id = device_id.clone();
 
     let stored = crate::p2p_group::StoredGroup {
-        id: id.clone(),
+        id: device_id.clone(),
         ssid: ssid.clone(),
-        psk: psk.clone(),
-        bssid: mac.clone(),
         freq,
+        nic: crate::p2p_group::NicIdentity {
+            mac: mac.clone(),
+            ifname: ifname.to_string(),
+        },
     };
     if let Err(e) = crate::p2p_group::save(&stored) {
         tracing::warn!("[P2P-GROUP] 保存分组失败（下次会重新生成）: {e}");
@@ -413,7 +693,7 @@ pub async fn prepare_group(ifname: &str) -> GroupInfo {
 
 /// 随机 8 位 PSK（用 File::read_exact 只读 8 字节，大小写字母+数字）。
 /// 注意：绝不能用 std::fs::read("/dev/urandom")——它会无限读取直到 OOM。
-fn random_psk() -> String {
+pub fn random_psk() -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
     let mut bytes = [0u8; 8];
     let ok = std::fs::File::open("/dev/urandom")
@@ -427,6 +707,386 @@ fn random_psk() -> String {
         bytes = seed.to_le_bytes();
     }
     bytes.iter().map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char).collect()
+}
+
+/// 真实 P2P GO 会话的清理状态（stop_group 使用）。
+struct P2pSessionState {
+    sta_ifname: String,
+    group_ifname: String,
+    network_id: Option<u32>,
+    dhcp: Option<std::process::Child>,
+}
+
+static P2P_SESSION: Mutex<Option<P2pSessionState>> = Mutex::new(None);
+
+/// 通过 wpa_supplicant D-Bus 建 P2P GO（不依赖 wpa_cli ctrl socket）。
+async fn dbus_group_add(ifname: &str) -> anyhow::Result<()> {
+    use zbus::zvariant::OwnedObjectPath;
+    let conn = zbus::Connection::system()
+        .await
+        .context("连接系统 D-Bus 失败")?;
+    let root = zbus::Proxy::new(
+        &conn,
+        "fi.w1.wpa_supplicant1",
+        "/fi/w1/wpa_supplicant1",
+        "fi.w1.wpa_supplicant1",
+    )
+    .await?;
+    let path: OwnedObjectPath = root
+        .call("GetInterface", &(ifname,))
+        .await
+        .with_context(|| format!("D-Bus 找不到接口 {ifname}"))?;
+    let p2p = zbus::Proxy::new(
+        &conn,
+        "fi.w1.wpa_supplicant1",
+        path.as_str(),
+        "fi.w1.wpa_supplicant1.Interface.P2PDevice",
+    )
+    .await?;
+    let args = std::collections::HashMap::<String, zbus::zvariant::Value<'_>>::new();
+    let r: Result<(), zbus::Error> = p2p.call("GroupAdd", &(args,)).await;
+    r.with_context(|| "D-Bus GroupAdd 失败".to_string())
+}
+
+/// 暂停 NetworkManager 对网卡的托管，防止建组后 NM 抢回接口切成 AP/station。
+/// 等价于配置 unmanaged-devices，但运行时可切换，结束时必须 managed yes 恢复。
+async fn set_nm_managed(ifname: &str, managed: bool) {
+    let value = if managed { "yes" } else { "no" };
+    let r = nmcli(
+        &["device", "set", ifname, "managed", value],
+        Duration::from_secs(15),
+    )
+    .await;
+    match r {
+        Ok(ref o) if o.status.success() => {
+            info!("[P2P-GO] NM 托管 {ifname} = {value}")
+        }
+        Ok(o) => warn!(
+            "[P2P-GO] 设置 NM managed={value} 失败: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => warn!("[P2P-GO] 设置 NM managed={value} 失败: {e:#}"),
+    }
+}
+
+/// 读取组对象：优先独立组接口 `p2p-<ifname>-N` 上的 wpa_cli status，
+/// 没有控制 socket 时回退到主接口 status（主接口模式）。
+async fn read_group_status(sta_ifname: &str, group_ifname: &str, group: &mut GroupInfo) -> bool {
+    for candidate in [group_ifname, sta_ifname] {
+        for attempt in 1..=20 {
+            match cli(&["-i", candidate, "status"], Duration::from_secs(5)).await {
+                Ok(status) => {
+                    let mut mode_go = false;
+                    let mut ssid = String::new();
+                    let mut bssid = String::new();
+                    let mut freq = 0u32;
+                    for line in status.lines() {
+                        if let Some(v) = line.strip_prefix("ssid=") {
+                            ssid = v.trim().to_string();
+                        } else if let Some(v) = line.strip_prefix("bssid=") {
+                            bssid = v.trim().to_string();
+                        } else if let Some(v) = line.strip_prefix("freq=") {
+                            freq = v.trim().parse().unwrap_or(0);
+                        } else if let Some(v) = line.strip_prefix("mode=") {
+                            mode_go = v.trim().eq_ignore_ascii_case("P2P GO");
+                        }
+                    }
+                    if mode_go && !ssid.is_empty() {
+                        group.ssid = ssid;
+                        if !bssid.is_empty() {
+                            group.mac = bssid;
+                        }
+                        if freq != 0 {
+                            group.freq = freq;
+                        }
+                        info!(
+                            "[P2P-GO] 从 {candidate} 第 {attempt} 次读到 GO: ssid={} bssid={} freq={}MHz",
+                            group.ssid, group.mac, group.freq
+                        );
+                        return true;
+                    }
+                }
+                Err(e) => info!("[P2P-GO] {candidate} 第 {attempt} 次 status 不可用: {e:#}"),
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+    false
+}
+
+async fn read_group_passphrase(sta_ifname: &str, group_ifname: &str, group: &mut GroupInfo) -> bool {
+    // 优先 D-Bus Group.Passphrase（GO 端始终可读，且不依赖 ctrl socket）。
+    if let Some(psk) = dbus_group_passphrase().await {
+        if !psk.is_empty() {
+            group.psk = psk;
+            return true;
+        }
+    }
+    for candidate in [group_ifname, sta_ifname] {
+        for _ in 0..10 {
+            if let Ok(p) = cli(
+                &["-i", candidate, "p2p_get_passphrase"],
+                Duration::from_secs(5),
+            )
+            .await
+            {
+                if !p.trim().is_empty() {
+                    group.psk = p.trim().to_string();
+                    return true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+    false
+}
+
+/// 从 wpa_supplicant D-Bus 找 Group 对象读 Passphrase。
+/// 独立组接口模式下，Group 对象挂在另一个 Interface 对象下（不是主 ifname 那个），
+/// 所以要遍历所有 Interfaces 找带 Groups 子对象的那个。
+async fn dbus_group_passphrase() -> Option<String> {
+    use zbus::zvariant::OwnedObjectPath;
+
+    let conn = zbus::Connection::system().await.ok()?;
+    let root = zbus::Proxy::new(
+        &conn,
+        "fi.w1.wpa_supplicant1",
+        "/fi/w1/wpa_supplicant1",
+        "fi.w1.wpa_supplicant1",
+    )
+    .await
+    .ok()?;
+    let ifaces: Vec<OwnedObjectPath> = root.get_property("Interfaces").await.ok()?;
+
+    for _ in 0..20 {
+        for ipath in &ifaces {
+            let p2p = match zbus::Proxy::new(
+                &conn,
+                "fi.w1.wpa_supplicant1",
+                ipath.as_str(),
+                "fi.w1.wpa_supplicant1.Interface.P2PDevice",
+            )
+            .await
+            {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            let gpath: OwnedObjectPath = match p2p.get_property("Group").await {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            if gpath.as_str() == "/" {
+                continue;
+            }
+            if let Ok(g) = zbus::Proxy::new(
+                &conn,
+                "fi.w1.wpa_supplicant1",
+                gpath.as_str(),
+                "fi.w1.wpa_supplicant1.Group",
+            )
+            .await
+            {
+                if let Ok(pass) = g.get_property::<String>("Passphrase").await {
+                    if !pass.is_empty() {
+                        return Some(pass);
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    None
+}
+
+/// 启动真实 Wi-Fi Direct GO（wpa_supplicant P2P，主接口模式）。
+///
+/// 实测本机独立组接口(p2p-wlp2s0-N)的 GO 会被立刻拆掉（state DOWN、无
+/// SSID/channel、密码读不到），只有主接口模式能稳定 beacon 且密码可读。
+/// 主接口变 GO 会替换掉 station。注意：必须在建组完成后才暂停 NM 托管，
+/// 否则 managed=no 会关掉 wpa_supplicant 实例导致建组失败；结束时恢复托管。
+pub async fn start_p2p_group(ifname: &str) -> anyhow::Result<GroupInfo> {
+    info!("[P2P-GO] 启动 Wi-Fi Direct GO（{ifname}，主接口模式）…");
+    let mut group = prepare_group(ifname).await;
+
+    // 实测：本机独立组接口(p2p-wlp2s0-N)能建出接口但 GO 立刻被拆（state DOWN、
+    // 无 SSID/channel，密码也读不到）；主接口模式稳定 beacon 且密码可读。
+    // 注意：不能在这里暂停 NM —— managed=no 会关掉 wpa_supplicant，
+    // 导致 D-Bus/wpa_cli 都连不上；要等 GO 建好、凭据读完后再暂停。
+
+    let _ = cli(
+        &["-i", ifname, "p2p_group_remove", ifname],
+        Duration::from_secs(5),
+    )
+    .await;
+    let _ = cli(&["-i", ifname, "disconnect"], Duration::from_secs(5)).await;
+    let _ = cli(
+        &["-i", ifname, "set", "p2p_no_group_iface", "1"],
+        Duration::from_secs(5),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    if let Err(e) = dbus_group_add(ifname).await {
+        info!("[P2P-GO] D-Bus 建组失败，回退 wpa_cli: {e:#}");
+        cli(&["-i", ifname, "p2p_group_add"], Duration::from_secs(30))
+            .await
+            .context("启动 P2P GO 失败（wpa_cli p2p_group_add）")?;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let group_ifname = ifname.to_string();
+    group.ifname = group_ifname.clone();
+
+    // 主接口状态/密码轮询，读不到就失败。
+    if !read_group_status(ifname, &group_ifname, &mut group).await {
+        let _ = cleanup_failed_group(ifname, &group_ifname).await;
+        set_nm_managed(ifname, true).await;
+        anyhow::bail!("P2P 组已创建但未进入 GO 状态（读不到实际 SSID）");
+    }
+    if !read_group_passphrase(ifname, &group_ifname, &mut group).await {
+        let _ = cleanup_failed_group(ifname, &group_ifname).await;
+        set_nm_managed(ifname, true).await;
+        anyhow::bail!("P2P GO 已启动但读不到实际密码");
+    }
+    info!(
+        "[P2P-GO] 实际凭据: ssid={} psk={} bssid={} freq={}MHz",
+        group.ssid, group.psk, group.mac, group.freq
+    );
+
+    // GO 已建好且凭据读完，此时才暂停 NM 托管，防止它把主接口抢回去切 Hotspot。
+    // 不能在建组前做：那会关掉 wpa_supplicant 实例。
+    set_nm_managed(ifname, false).await;
+
+    group.ip = "192.168.49.1".into();
+    if let Err(e) = configure_go_network(&group_ifname) {
+        let _ = cleanup_failed_group(ifname, &group_ifname).await;
+        set_nm_managed(ifname, true).await;
+        return Err(e);
+    }
+
+    let stored = crate::p2p_group::StoredGroup {
+        id: group.id.clone(),
+        ssid: group.ssid.clone(),
+        freq: group.freq,
+        nic: crate::p2p_group::NicIdentity {
+            mac: physical_mac(ifname),
+            ifname: ifname.to_string(),
+        },
+    };
+    let _ = crate::p2p_group::save(&stored);
+
+    *P2P_SESSION.lock().unwrap() = Some(P2pSessionState {
+        sta_ifname: ifname.to_string(),
+        group_ifname: group_ifname.clone(),
+        network_id: None,
+        dhcp: DHCP_CHILD.lock().unwrap().take(),
+    });
+
+    info!(
+        "[P2P-GO] 已启动: id={} ssid={} psk={} bssid={} freq={}MHz ip={}",
+        group.id, group.ssid, group.psk, group.mac, group.freq, group.ip
+    );
+    Ok(group)
+}
+
+/// 清理建组失败的现场：拆组、复位主接口模式。
+async fn cleanup_failed_group(ifname: &str, group_ifname: &str) -> anyhow::Result<()> {
+    let _ = cli(
+        &["-i", ifname, "p2p_group_remove", group_ifname],
+        Duration::from_secs(10),
+    )
+    .await;
+    let _ = cli(
+        &["-i", ifname, "p2p_group_remove", ifname],
+        Duration::from_secs(5),
+    )
+    .await;
+    let _ = cli(
+        &["-i", ifname, "set", "p2p_no_group_iface", "0"],
+        Duration::from_secs(5),
+    )
+    .await;
+    Ok(())
+}
+
+/// 给 P2P GO 组接口配置固定 IP，并启动 dnsmasq DHCP。
+///
+/// Android 的 P2P 客户端默认从 `192.168.49.1` 网关取地址；这些操作需要
+/// root / `CAP_NET_ADMIN`。失败时把明确原因交给上层，不静默假装成功。
+fn configure_go_network(group_ifname: &str) -> anyhow::Result<()> {
+    let ip = "192.168.49.1";
+    run_ip(&["link", "set", group_ifname, "up"])?;
+    let cidr = format!("{ip}/24");
+    run_ip(&["addr", "replace", cidr.as_str(), "dev", group_ifname]).map_err(|e| {
+        anyhow!(
+            "配置 P2P GO 地址 {ip}/24 失败: {e}。\n\
+             P2P GO 需要 root 或 CAP_NET_ADMIN；没有权限时请在设置中开启\
+             「用普通 AP 冒充 Wi-Fi Direct GO」，或让系统网络管理器接管该接口。"
+        )
+    })?;
+
+    let (dnsmasq, args) = dnsmasq_command(group_ifname, ip)?;
+    let mut child = std::process::Command::new(&dnsmasq)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("启动 DHCP 服务 {dnsmasq} 失败"))?;
+    std::thread::sleep(Duration::from_millis(250));
+    if let Ok(Some(status)) = child.try_wait() {
+        anyhow::bail!(
+            "DHCP 服务 {dnsmasq} 启动后立即退出（{status}）。\
+             P2P GO 绑定 DHCP 端口需要 root/CAP_NET_ADMIN；\
+             没有权限时请开启「用普通 AP 冒充 Wi-Fi Direct GO」，\
+             或以具备网络管理权限的方式运行本程序。"
+        );
+    }
+    *DHCP_CHILD.lock().unwrap() = Some(child);
+    info!(
+        "[P2P-GO] 组接口 {group_ifname} 已配置 {ip}/24，dnsmasq DHCP 已启动（{dnsmasq}）"
+    );
+    Ok(())
+}
+
+static DHCP_CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
+
+fn dnsmasq_command(ifname: &str, ip: &str) -> anyhow::Result<(String, Vec<String>)> {
+    // GUI 进程的 PATH 通常不含 /usr/sbin，必须用绝对路径，否则 spawn 报
+    // "No such file or directory"。
+    let bin = ["/usr/sbin/dnsmasq", "/usr/bin/dnsmasq", "/sbin/dnsmasq"]
+        .iter()
+        .find(|path| std::path::Path::new(path).exists())
+        .map(|path| path.to_string())
+        .ok_or_else(|| anyhow!("未找到 dnsmasq（/usr/sbin/dnsmasq），无法为 P2P GO 提供 DHCP"))?;
+    let args = vec![
+        "--no-daemon".to_string(),
+        "--no-resolv".to_string(),
+        "--no-hosts".to_string(),
+        "--leasefile-ro".to_string(),
+        "--port=0".to_string(),
+        "--bind-interfaces".to_string(),
+        format!("--interface={ifname}"),
+        "--dhcp-range=192.168.49.2,192.168.49.254,255.255.255.0,12h".to_string(),
+        format!("--dhcp-option=3,{ip}"),
+        format!("--dhcp-option=6,{ip}"),
+    ];
+    Ok((bin, args))
+}
+
+fn run_ip(args: &[&str]) -> anyhow::Result<()> {
+    let out = std::process::Command::new("ip")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .context("调用 ip 失败")?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "ip {} 失败: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 /// 第二步：真正启动 NM 热点，并读回实际信道频率写入 group.freq。
@@ -527,9 +1187,12 @@ pub async fn activate_group(group: &mut GroupInfo) -> anyhow::Result<()> {
                 let stored = crate::p2p_group::StoredGroup {
                     id: group.id.clone(),
                     ssid: group.ssid.clone(),
-                    psk: group.psk.clone(),
-                    bssid: group.mac.clone(),
                     freq: group.freq,
+                    // 身份用物理网卡 MAC，而不是 GO/AP 的实际 BSSID。
+                    nic: crate::p2p_group::NicIdentity {
+                        mac: physical_mac(&group.ifname),
+                        ifname: group.ifname.clone(),
+                    },
                 };
                 let _ = crate::p2p_group::save(&stored);
             }
@@ -571,6 +1234,25 @@ async fn actual_freq_and_bssid(ifname: &str) -> Option<(u32, String)> {
 /// 读物理（永久）MAC：/sys/class/net/<if>/address。
 /// 注意 own_bssid()（ip link）可能读到 NM 随机化后的临时 MAC，不能用于 AP BSSID。
 fn physical_mac(ifname: &str) -> String {
+    // 必须用 permaddr（永久 MAC），不能用 /sys/class/net/*/address：
+    // P2P GO 会把主接口 MAC 换成随机值，address 随之变化，导致每次发送
+    // 都误判"物理 MAC 变化"而反复重建分组。
+    if let Ok(out) = std::process::Command::new("ip")
+        .args(["-o", "link", "show", ifname])
+        .output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        // 注意：`ip -o` 用反斜杠分隔各段，紧跟 permaddr 的 token 可能带尾随 `\`，
+        // 必须先剥掉再做 MAC 校验，否则会把 "c0:...:cf\" 当成 MAC 存盘，
+        // 下次比较永不相等、每次发送都重建分组。
+        if let Some(rest) = text.split("permaddr ").nth(1) {
+            let tok = rest.split_whitespace().next().unwrap_or("");
+            let perm = tok.trim_end_matches('\\').to_ascii_lowercase();
+            if is_valid_mac(&perm) {
+                return perm;
+            }
+        }
+    }
     let mac = std::fs::read_to_string(format!("/sys/class/net/{ifname}/address"))
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
@@ -579,6 +1261,15 @@ fn physical_mac(ifname: &str) -> String {
     } else {
         mac
     }
+}
+
+/// 6 段十六进制 MAC 校验（防止把 ip 输出的其它 token 误当 MAC）。
+fn is_valid_mac(mac: &str) -> bool {
+    let parts: Vec<&str> = mac.split(':').collect();
+    parts.len() == 6
+        && parts.iter().all(|p| {
+            p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit())
+        })
 }
 
 async fn local_ip(ifname: &str) -> Option<String> {
@@ -614,8 +1305,45 @@ pub async fn own_bssid(ifname: &str) -> String {
     "00:00:00:00:00:00".to_string()
 }
 
-/// 结束会话：拆 AP（或 P2P 组），恢复原 WiFi 自动连接。
+/// 结束会话：拆 P2P 组或 AP，恢复原 WiFi 自动连接。
 pub async fn stop_group(_ifname: &str) {
+    let p2p = P2P_SESSION.lock().unwrap().take();
+    if let Some(mut st) = p2p {
+        if let Some(mut child) = st.dhcp.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = cli(
+            &[
+                "-i",
+                &st.sta_ifname,
+                "p2p_group_remove",
+                &st.group_ifname,
+            ],
+            Duration::from_secs(10),
+        )
+        .await;
+        if let Some(id) = st.network_id {
+            let _ = cli(
+                &["-i", &st.sta_ifname, "remove_network", &id.to_string()],
+                Duration::from_secs(5),
+            )
+            .await;
+        }
+        // 恢复主接口正常 station 模式，去掉 P2P 临时地址。
+        let cidr = "192.168.49.1/24";
+        let _ = run_ip(&["addr", "del", cidr, "dev", &st.group_ifname]);
+        let _ = cli(
+            &["-i", &st.sta_ifname, "set", "p2p_no_group_iface", "0"],
+            Duration::from_secs(5),
+        )
+        .await;
+        // 恢复 NM 托管，让 NetworkManager 自己处理 station 重连；
+        // 不主动 nmcli connect，避免误选 Hotspot 配置。
+        set_nm_managed(&st.sta_ifname, true).await;
+        info!("[P2P-GO] 组 {} 已移除，NM 托管已恢复", st.group_ifname);
+    }
+
     if AP_ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = nmcli(&["connection", "down", AP_CONNECTION], Duration::from_secs(20)).await;
         let _ = nmcli(&["connection", "delete", AP_CONNECTION], Duration::from_secs(15)).await;
@@ -628,19 +1356,12 @@ pub async fn stop_group(_ifname: &str) {
         }
         info!("[AP] 热点已拆除，其它 WiFi 连接 autoconnect 已恢复");
     }
-    // P2P 组清理（若曾用采集/诊断路径建过）
-    let ifname = _ifname;
-    let args = ["-i", ifname, "p2p_group_remove", ifname];
-    match cli(&args, Duration::from_secs(10)).await {
-        Ok(_) => info!("[P2P-GO] 组已移除"),
-        Err(e) => tracing::debug!("[P2P-GO] 无需移除组: {e}"),
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        channel_to_freq, is_5g, parse_iw_frequencies, parse_iw_modes, supports_p2p, valid_channel,
+        channel_to_freq, is_5g, parse_iw_frequencies, parse_iw_modes, valid_channel,
     };
 
     #[test]
@@ -683,8 +1404,20 @@ mod tests {
     }
 
     #[test]
-    fn detects_current_card_without_p2p() {
-        assert_eq!(supports_p2p("wlp2s0"), Some(false));
+    fn parser_detects_downstream_p2p_go_and_client_modes() {
+        let iw = "Wiphy phy0\n\tSupported interface modes:\n\
+                 \t * IBSS\n\t * managed\n\t * AP\n\t * monitor\n\
+                 \t * P2P-client\n\t * P2P-GO\n\
+                 Band 1:\n";
+        assert_eq!(parse_iw_modes(iw), Some(true));
+    }
+
+    #[test]
+    fn capability_reports_current_card() {
+        let cap = super::capability();
+        assert!(cap.ifname.is_some(), "应找到无线网卡");
+        // rtw88 downstream 驱动报告 P2P-GO/P2P-client；接线后应判为支持。
+        assert_eq!(cap.supports_p2p, Some(true));
     }
 
     #[test]

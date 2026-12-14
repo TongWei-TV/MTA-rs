@@ -66,6 +66,8 @@ async fn main() -> Result<()> {
         device,
         files: vec![file],
         sender_name: mtapy_core::system_device_name(),
+        ap_p2p_emulation: true,
+        cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let handle = service::spawn(job, tx);
 
@@ -74,9 +76,20 @@ async fn main() -> Result<()> {
     while !finished {
         match tokio::time::timeout(Duration::from_secs(240), rx.recv()).await {
             Ok(Ok(ev)) => match ev {
-                Event::Preparing { device } => println!("[CAP][SEND-EVT] Preparing: {device}"),
-                Event::WaitingReceiver { port, ip, ssid, psk } => {
-                    println!("[CAP][SEND-EVT] WaitingReceiver: port={port} ip={ip} ssid={ssid} psk={psk}");
+                Event::Preparing { device, mode } => {
+                    println!("[CAP][SEND-EVT] Preparing: {device} mode={}", mode.label())
+                }
+                Event::WaitingReceiver {
+                    port,
+                    ip,
+                    ssid,
+                    psk,
+                    mode,
+                } => {
+                    println!(
+                        "[CAP][SEND-EVT] WaitingReceiver: port={port} ip={ip} ssid={ssid} psk={psk} mode={}",
+                        mode.label()
+                    );
                 }
                 Event::RequestSent => println!("[CAP][SEND-EVT] sendRequest 已发出"),
                 Event::Progress { transferred, total } => {
@@ -84,6 +97,8 @@ async fn main() -> Result<()> {
                 }
                 Event::Completed => println!("[CAP][SEND-EVT] Completed"),
                 Event::Rejected { reason } => println!("[CAP][SEND-EVT] Rejected: {reason}"),
+                Event::Incomplete => println!("[CAP][SEND-EVT] Incomplete（对方未收齐）"),
+                Event::Cancelled => println!("[CAP][SEND-EVT] Cancelled（本机取消）"),
                 Event::Failed { reason } => println!("[CAP][SEND-EVT] Failed: {reason}"),
                 Event::Finished => {
                     println!("[CAP][SEND-EVT] Finished —— 采集结束");

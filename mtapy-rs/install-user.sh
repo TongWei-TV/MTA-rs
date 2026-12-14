@@ -20,6 +20,31 @@ NEW_APP_ID="io.github.mtalinux.MtaLinux"
 
 mkdir -p "$(dirname "$BIN")" "$APP_DIR" "$ICON_DIR" "$DBUS_DIR"
 install -m755 "$BIN_SRC" "$BIN"
+
+# 真 Wi-Fi Direct GO（P2P）需要拉起组接口、配置 192.168.49.1/24 并启动
+# dnsmasq DHCP，这些操作要求 CAP_NET_ADMIN（root 或文件能力）。
+# 每次 install 会覆盖二进制、丢掉旧能力，因此装完立刻重设。
+# 注意：赋予文件能力后，任何能执行该二进制的用户都会获得 CAP_NET_ADMIN。
+CAP="cap_net_admin,cap_net_bind_service,cap_net_raw+eip"
+SETCAP=""
+for p in setcap /sbin/setcap /usr/sbin/setcap; do
+    if command -v "$p" >/dev/null 2>&1 || [ -x "$p" ]; then
+        SETCAP="$p"
+        break
+    fi
+done
+if [ -n "$SETCAP" ]; then
+    echo ">> 设置 P2P 所需文件能力（需要 sudo 密码，输入一次）"
+    if sudo "$SETCAP" "$CAP" "$BIN"; then
+        echo "已为 $BIN 设置 $CAP（真 P2P GO 可用）"
+    else
+        echo ">> 能力设置失败或已取消。真 P2P GO 需要 CAP_NET_ADMIN；"
+        echo "   可稍后手动执行：sudo $SETCAP $CAP $BIN"
+    fi
+else
+    echo ">> 未找到 setcap（libcap2-bin），无法自动授予 CAP_NET_ADMIN；真 P2P 将不可用。"
+fi
+
 install -m644 crates/mtapy-gtk/data/icons/mta-linux-app-icon.svg \
     "$ICON_DIR/$NEW_APP_ID.svg"
 sed "s|@BIN@|$BIN|g" crates/mtapy-gtk/data/$NEW_APP_ID.desktop.in \
@@ -44,5 +69,7 @@ fi
 echo "已安装：$BIN"
 echo "配置目录：~/.config/mta-linux（旧 mta-receive 配置会自动迁移）"
 echo "应用菜单：MTA 互传（首次启动不会自动开机启动，去设置里打开）"
-echo "发送：文件管理器右键「使用 MTA 发送」→ 设备列表；传输链路尚未接入"
+echo "发送：文件管理器右键「使用 MTA 发送」→ 设备列表（P2P 能力/权限自动检测）"
 echo "托盘依赖 GNOME 扩展：AppIndicator and KStatusNotifierItem Support"
+echo "提示：真 P2P GO 需要 CAP_NET_ADMIN；若未授予，请开启设置里的「用普通 AP 冒充 Wi-Fi Direct GO」"
+echo "权限只在安装时申请一次；升级/重装需要重新设置。"

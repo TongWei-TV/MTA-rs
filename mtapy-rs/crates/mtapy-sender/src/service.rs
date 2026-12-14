@@ -3,15 +3,17 @@
 //! UI 通过 [`SendJob`] 下发任务，通过 [`Event`] 收进度/结果。
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use async_channel::Sender;
-use tracing::warn;
+use tracing::{info, warn};
 
 use serde_json::json;
 use mtapy_io::ble_client;
-use mtapy_io::p2p_go;
+use mtapy_io::p2p_go::{self, SendLinkMode};
 use mtapy_io::sender_transport::{self, SenderConfig, SenderEvent};
 use mtapy_io::scan::FoundDevice;
 
@@ -22,18 +24,26 @@ pub struct SendJob {
     pub files: Vec<PathBuf>,
     /// 写入 WSS `senderName`：设置里的自定义名，空则由调用方解析为系统设备名。
     pub sender_name: String,
+    /// 设置里是否允许不支持 P2P 时用普通 AP 冒充。
+    pub ap_p2p_emulation: bool,
+    /// 用户取消发送（先发 status 再断网）。
+    pub cancel: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
 pub enum Event {
-    /// 建 P2P 组中。
-    Preparing { device: String },
+    /// 建网点中。
+    Preparing {
+        device: String,
+        mode: SendLinkMode,
+    },
     /// BLE 凭据已写入，等待手机连接。
     WaitingReceiver {
         port: u16,
         ip: String,
         ssid: String,
         psk: String,
+        mode: SendLinkMode,
     },
     /// sendRequest 已发出。
     RequestSent,
@@ -43,6 +53,10 @@ pub enum Event {
     Completed,
     /// 对端拒绝。
     Rejected { reason: String },
+    /// 对端报告文件未收齐（type=2）。
+    Incomplete,
+    /// 用户主动取消发送。
+    Cancelled,
     /// 失败。
     Failed { reason: String },
     /// 任务结束。
@@ -55,22 +69,132 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
         let _ = events.try_send(e);
     };
 
+    // 面板与发送服务各探测一次：面板用于即时拦截，服务端用于按当前硬件复核，
+    // 避免用户在面板打开后换网卡/驱动造成模式不一致。
+    let ifname = p2p_go::detect_wireless_ifname().ok_or_else(|| {
+        emit(Event::Finished);
+        anyhow!("没有找到可用的无线网卡，无法发送文件")
+    })?;
+    let cap = p2p_go::capability();
+    let mut mode = if cap.can_use_p2p() {
+        SendLinkMode::P2pGo
+    } else if job.ap_p2p_emulation {
+        SendLinkMode::ApEmulation
+    } else {
+        emit(Event::Failed {
+            reason: format!(
+                "{} 请在「设置 → 发送」中开启「用普通 AP 冒充 Wi-Fi Direct GO」，\
+                 或换用支持 P2P 的无线网卡。",
+                cap.unsupported_message()
+            ),
+        });
+        emit(Event::Finished);
+        return Err(anyhow!("网卡不支持 P2P 且未允许 AP 冒充"));
+    };
+
     emit(Event::Preparing {
         device: job.device.name.clone(),
+        mode,
     });
 
-    // 1) 准备热点凭据 → 启动 AP → 等芯片稳定 → BLE 写凭据（顺序见 PROGRESS §18.15）。
-    //    本机网卡不支持 P2P，统一走 NetworkManager 热点 P2P GO 模式。
-    let ifname = "wlp2s0";
-    let mut group = p2p_go::prepare_group(ifname).await;
-    // 采集模式：不真起热点，让流程走到 BLE 写凭据后超时（与之前采集一致）。
-    let capture_mode = std::env::var("MTA_SEND_CAPTURE").as_deref() == Ok("1");
-    if !capture_mode {
-        if let Err(e) = p2p_go::activate_group(&mut group).await {
-            emit(Event::Failed { reason: format!("{e:#}") });
-            emit(Event::Finished);
-            return Err(e).context("启动热点 AP 失败");
+    // 0) 先连 GATT、读 DeviceInfo（先于建组）：建组会切无线芯片，
+    //    先建立 BLE 连接可避免 "target object was either not present or removed"。
+    let _ble_session = bluer::Session::new().await.context("连接 BlueZ 失败")?;
+    let ble_adapter = _ble_session
+        .default_adapter()
+        .await
+        .context("找不到蓝牙适配器")?;
+    let ble_addr: bluer::Address = job
+        .device
+        .address
+        .parse()
+        .map_err(|_| anyhow!("设备地址非法: {}", job.device.address))?;
+    let (ble_dev, ble_info) = ble_client::read_device_info(&ble_adapter, ble_addr)
+        .await
+        .context("连接手机蓝牙失败")?;
+    tracing::info!("[CAP][SEND-DEVINFO] 收到 DeviceInfo = {ble_info}");
+    tracing::info!(
+        "[CAP][SEND-DEVINFO] peer_key = {:?}",
+        ble_client::peer_key(&ble_info)
+            .map(|k| format!("{}...(长度{})", &k[..k.len().min(20)], k.len()))
+    );
+
+    // 1) 建网：优先真 P2P GO；失败且用户允许时自动回退普通 AP（本机常见：
+    //    wpa_cli/P2P 控制面不可用，或组接口地址/DHCP 需要 root 权限）。
+    //    顺序：建网 → 等芯片稳定 → BLE 写凭据（手机收到凭据后会立即连热点）。
+    let mut via_helper = false;
+    let group = match mode {
+        SendLinkMode::P2pGo => {
+            // 优先 root helper：独立 supplicant + persistent 凭据，稳定且不需读密码。
+            let helper_result = if mtapy_io::p2p_helper::available().await {
+                // SSID/id/bssid/freq 复用分组配置；PSK 不持久化，每次随机生成。
+                let stored = p2p_go::prepare_group(&ifname).await;
+                let fresh_psk = p2p_go::random_psk();
+                info!("[SEND-SVC] 本次会话随机 PSK={fresh_psk}（不写入 p2p_group.json）");
+                mtapy_io::p2p_helper::create_group(
+                    &ifname,
+                    &stored.id,
+                    &stored.ssid,
+                    &fresh_psk,
+                    stored.freq,
+                )
+                .await
+            } else {
+                Err(anyhow!("P2P helper 未安装或未启动，使用本地建组"))
+            };
+            match helper_result {
+                Ok(g) => {
+                    via_helper = true;
+                    // 实际工作频率与持久化值不同时才回写（helper 可能按当前能力
+                    // 重选了信道）；相同则不动配置文件。
+                    if let Some(mut st) = mtapy_io::p2p_group::load() {
+                        if st.freq != g.freq {
+                            let old_freq = st.freq;
+                            st.freq = g.freq;
+                            match mtapy_io::p2p_group::save(&st) {
+                                Ok(()) => info!(
+                                    "[SEND-SVC] 实际频率 {}MHz 与持久化值 {}MHz 不同，已回写 p2p_group.json",
+                                    g.freq, old_freq
+                                ),
+                                Err(e) => warn!("[SEND-SVC] 回写实际频率失败: {e}"),
+                            }
+                        }
+                    }
+                    info!("[SEND-SVC] P2P GO 由 root helper 建立: ssid={} bssid={}", g.ssid, g.mac);
+                    g
+                }
+                Err(e) => {
+                    warn!("[SEND-SVC] helper 建组不可用，回退本地路径: {e:#}");
+                    match p2p_go::start_p2p_group(&ifname).await {
+                        Ok(g) => g,
+                        Err(e) => {
+                            p2p_go::stop_group(&ifname).await;
+                            if !job.ap_p2p_emulation {
+                                return Err(e).context(
+                                    "启动 Wi-Fi Direct GO 失败（P2P 控制面或网络权限不可用）。\
+                                     如需用普通 AP 发送，请先在「设置 → 发送」中开启\
+                                     「用普通 AP 冒充 Wi-Fi Direct GO」",
+                                );
+                            }
+                            warn!("[SEND-SVC] P2P GO 建网失败，按设置回退普通 AP 近似: {e:#}");
+                            mode = SendLinkMode::ApEmulation;
+                            emit(Event::Preparing {
+                                device: job.device.name.clone(),
+                                mode,
+                            });
+                            start_ap_group(&ifname).await.context("启动热点 AP 失败")?
+                        }
+                    }
+                }
+            }
         }
+        SendLinkMode::ApEmulation => {
+            start_ap_group(&ifname).await.context("启动热点 AP 失败")?
+        }
+    };
+    // P2P 组创建会动共享无线芯片，等蓝牙侧稳定后再连 BLE，
+    // 否则常见 "target object was either not present or removed"。
+    if mode == SendLinkMode::P2pGo {
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
     let group_ifname = group.ifname.clone();
@@ -84,93 +208,211 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
     // —— new Random(currentTimeMillis()).nextLong() 的十进制串（可为负数）。
     let task_id = mtapy_core::task_id::current_task_id();
     tracing::info!("[SEND] 业务任务 ID = {}（Random(now ms).nextLong()）", task_id);
-    let result = async {
-        // 2) BLE 连接收方：读 DeviceInfo、写加密后的 P2pInfo（带重试）
-        let session = bluer::Session::new().await.context("连接 BlueZ 失败")?;
-        let adapter = session.default_adapter().await.context("找不到蓝牙适配器")?;
-        let addr: bluer::Address = job
-            .device
-            .address
-            .parse()
-            .map_err(|_| anyhow!("设备地址非法: {}", job.device.address))?;
-        let (dev, info) = ble_client::read_device_info(&adapter, addr).await?;
-        // ===== [CAP] 采集点：发送方向收到的 DeviceInfo 与对端公钥 =====
-        tracing::info!("[CAP][SEND-DEVINFO] 收到 DeviceInfo = {info}");
-        tracing::info!("[CAP][SEND-DEVINFO] peer_key = {:?}", ble_client::peer_key(&info).map(|k| format!("{}...(长度{})", &k[..k.len().min(20)], k.len())));
+    // 2) 先把 WSS/HTTPS 服务准备好（打包 ZIP + 监听端口 + TLS），再写凭据。
+    //    手机拿到 P2pInfo 后可能立刻连上来（大文件打包耗时更明显），
+    //    服务必须已经在监听，否则手机会连到一个没人接的端口。
+    let port = free_port().await?;
+    let cfg = SenderConfig {
+        task_id: task_id.clone(),
+        sender_id: device_id.clone(),
+        files: job.files.clone(),
+        sender_name: job.sender_name.clone(),
+        bind: group_ip.clone(),
+        port,
+        cancel: job.cancel.clone(),
+    };
+    let prepared = match sender_transport::prepare_session(&cfg).await {
+        Ok(p) => p,
+        Err(e) => {
+            cleanup_group(&group_ifname, via_helper).await;
+            emit(Event::Finished);
+            return Err(e).context("准备 WSS 发送服务失败");
+        }
+    };
+    let port = prepared.port();
+    let (tx, rx) = async_channel::unbounded::<SenderEvent>();
+    let events_fwd = events.clone();
+    let (fwd_ip, fwd_ssid, fwd_psk) =
+        (group_ip.clone(), group_ssid.clone(), group_psk.clone());
+    let mut forward = tokio::spawn(async move {
+        let emit = |e: Event| {
+            let _ = events_fwd.try_send(e);
+        };
+        while let Ok(e) = rx.recv().await {
+            match e {
+                SenderEvent::Started { port } => emit(Event::WaitingReceiver {
+                    port,
+                    ip: fwd_ip.clone(),
+                    ssid: fwd_ssid.clone(),
+                    psk: fwd_psk.clone(),
+                    mode,
+                }),
+                SenderEvent::RequestSent => emit(Event::RequestSent),
+                SenderEvent::Progress {
+                    transferred,
+                    total,
+                } => emit(Event::Progress {
+                    transferred,
+                    total,
+                }),
+                SenderEvent::Completed => emit(Event::Completed),
+                SenderEvent::Rejected { reason } => emit(Event::Rejected { reason }),
+                SenderEvent::Incomplete => emit(Event::Incomplete),
+                SenderEvent::Cancelled => emit(Event::Cancelled),
+                SenderEvent::Failed { reason } => emit(Event::Failed { reason }),
+            }
+        }
+    });
+    // 服务先跑起来（accept 已在等待），随后才写凭据。
+    let server = tokio::spawn(sender_transport::run_session(prepared, cfg, tx));
 
-        let port = free_port().await?;
-        let info_json = p2p_info_json(&group, port, &device_id, ble_client::peer_key(&info))?;
-        // ===== [CAP] 采集点：P2pInfo 加密前后对照 =====
-        tracing::info!("[CAP][SEND-P2P-PLAIN] 明文凭据(发送前): id={} ssid={} psk={} mac={} port={} freq={}MHz",
-            device_id, group.ssid, group.psk, group.mac, port, group.freq);
-        tracing::info!("[CAP][SEND-P2P-FINAL] 最终写入值(可能加密) = {info_json}");
-        ble_client::write_p2p_info(&dev, &info_json).await?;
+    // 3) 写加密后的 P2pInfo（用建组前已建立的 BLE 连接；失效则重连再写）
+    let plain = std::env::var("MTA_SEND_PLAIN").as_deref() == Ok("1");
+    let peer_key = if plain {
+        tracing::warn!("[SEND] MTA_SEND_PLAIN=1，强制明文 P2pInfo（忽略对端 key）");
+        None
+    } else {
+        ble_client::peer_key(&ble_info)
+    };
+    let info_json = p2p_info_json(&group, port, &device_id, peer_key)?;
+    // ===== [CAP] 采集点：P2pInfo 加密前后对照 =====
+    tracing::info!("[CAP][SEND-P2P-PLAIN] 明文凭据(发送前): id={} ssid={} psk={} mac={} port={} freq={}MHz",
+        device_id, group.ssid, group.psk, group.mac, port, group.freq);
+    tracing::info!("[CAP][SEND-P2P-FINAL] 最终写入值(可能加密) = {info_json}");
+    let write_result = async {
+        if let Err(e) = ble_client::write_p2p_info(&ble_dev, &info_json).await {
+            warn!("[SEND] 建组后原 BLE 连接失效，重连写凭据: {e:#}");
+            let (dev2, _info2) = ble_client::read_device_info(&ble_adapter, ble_addr)
+                .await
+                .context("建组后重连 BLE 失败")?;
+            ble_client::write_p2p_info(&dev2, &info_json).await?;
+        }
         emit(Event::WaitingReceiver {
             port,
             ip: group_ip.clone(),
             ssid: group_ssid.clone(),
             psk: group_psk.clone(),
+            mode,
         });
-        Ok::<u16, anyhow::Error>(port)
-    }
-    .await;
-
-    let port = match result {
-        Ok(p) => p,
-        Err(e) => {
-            p2p_go::stop_group(&group_ifname).await;
-            emit(Event::Finished);
-            return Err(e);
-        }
-    };
-
-    // 3) 启动 WSS + HTTPS 服务，等手机连接/下载/status
-    let result = async {
-        let cfg = SenderConfig {
-            task_id: task_id.clone(),
-            sender_id: device_id.clone(),
-            files: job.files.clone(),
-            sender_name: job.sender_name.clone(),
-            bind: group_ip.clone(),
-            port,
-        };
-        let (tx, rx) = async_channel::unbounded::<SenderEvent>();
-        let events_fwd = events.clone();
-        let forward = tokio::spawn(async move {
-            let emit = |e: Event| {
-                let _ = events_fwd.try_send(e);
-            };
-            while let Ok(e) = rx.recv().await {
-                match e {
-                    SenderEvent::Started { port } => emit(Event::WaitingReceiver {
-                        port,
-                        ip: group_ip.clone(),
-                        ssid: group_ssid.clone(),
-                        psk: group_psk.clone(),
-                    }),
-                    SenderEvent::RequestSent => emit(Event::RequestSent),
-                    SenderEvent::Progress {
-                        transferred,
-                        total,
-                    } => emit(Event::Progress {
-                        transferred,
-                        total,
-                    }),
-                    SenderEvent::Completed => emit(Event::Completed),
-                    SenderEvent::Rejected { reason } => emit(Event::Rejected { reason }),
-                    SenderEvent::Failed { reason } => emit(Event::Failed { reason }),
-                }
-            }
-        });
-        sender_transport::serve_session(cfg, tx).await?;
-        forward.abort();
         Ok::<(), anyhow::Error>(())
     }
     .await;
 
-    p2p_go::stop_group(&group_ifname).await;
+    if let Err(e) = write_result {
+        server.abort();
+        cleanup_group(&group_ifname, via_helper).await;
+        emit(Event::Finished);
+        return Err(e);
+    }
+
+    // 3.5) 接收端接入兜底（通用规则）：写凭据后每 2 秒检查 GO 接口关联数，
+    //      无接入就重写一次 P2pInfo；连续 5 次（10 秒）仍无接入 → 判定接收端超时，
+    //      中止本次传输并清理连接。手机可能把新 id 当陌生设备首次不响应，
+    //      重写可促使其重新登记；一旦有设备接入立即进入等待下载阶段。
+    if mode == SendLinkMode::P2pGo {
+        for round in 1..=5u32 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if go_station_count().await > 0 {
+                info!("[SEND] 接收端已接入（第 {round} 次检查），开始等待下载");
+                break;
+            }
+            info!("[SEND] 第 {round}/5 次检查：GO 接口仍无接入，重写一次 P2pInfo");
+            if let Err(e) = ble_client::write_p2p_info(&ble_dev, &info_json).await {
+                warn!("[SEND] 原 BLE 连接重写失败，重连后再写: {e:#}");
+                match ble_client::read_device_info(&ble_adapter, ble_addr).await {
+                    Ok((dev2, _)) => {
+                        if let Err(e) = ble_client::write_p2p_info(&dev2, &info_json).await {
+                            warn!("[SEND] 凭据重写失败: {e:#}");
+                        }
+                    }
+                    Err(e) => warn!("[SEND] 重连 BLE 失败，跳过本次重写: {e:#}"),
+                }
+            }
+            if round == 5 {
+                warn!("[SEND] 10 秒内接收端始终未接入，判定接收端超时，中止传输");
+                server.abort();
+                let _ = tokio::time::timeout(Duration::from_secs(2), &mut forward).await;
+                forward.abort();
+                cleanup_group(&group_ifname, via_helper).await;
+                emit(Event::Failed {
+                    reason: "接收端超时：手机未连上本机热点。请确认手机已打开「互传」并处于接收界面".into(),
+                });
+                emit(Event::Finished);
+                return Err(anyhow!("接收端 10 秒内未接入，已中止本次传输"));
+            }
+        }
+    }
+
+    // 4) 等服务结束（手机下载/回 status、用户取消或 180s 超时）
+    let result = match server.await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(anyhow!("发送服务异常退出: {e}")),
+    };
+    // run_session 用 try_send 投递最终事件后立刻返回；这里等转发任务
+    // 把 Completed/Rejected/Failed 真正送到 UI，不能直接 abort。
+    let _ = tokio::time::timeout(Duration::from_secs(2), &mut forward).await;
+    forward.abort();
+    cleanup_group(&group_ifname, via_helper).await;
     emit(Event::Finished);
     result
+}
+
+/// GO 侧当前关联设备数（`iw dev <p2p-iface> station dump` 里的 Station 条数）。
+async fn go_station_count() -> usize {
+    let devs = match tokio::process::Command::new("/usr/sbin/iw")
+        .arg("dev")
+        .output()
+        .await
+    {
+        Ok(o) => o,
+        Err(_) => return 0,
+    };
+    let text = String::from_utf8_lossy(&devs.stdout).to_string();
+    let ifaces: Vec<String> = text
+        .lines()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("Interface ")?;
+            rest.starts_with("p2p-").then(|| rest.trim().to_string())
+        })
+        .collect();
+    let mut count = 0usize;
+    for ifname in ifaces {
+        if let Ok(o) = tokio::process::Command::new("/usr/sbin/iw")
+            .args(["dev", &ifname, "station", "dump"])
+            .output()
+            .await
+        {
+            count += String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| l.starts_with("Station "))
+                .count();
+        }
+    }
+    count
+}
+
+/// 结束会话：helper 建的组交给 helper 拆，本地建的组本地拆。
+async fn cleanup_group(ifname: &str, via_helper: bool) {
+    if via_helper {
+        if let Err(e) = mtapy_io::p2p_helper::destroy_group().await {
+            warn!("[SEND-SVC] helper DestroyGroup 失败: {e:#}");
+        }
+    } else {
+        p2p_go::stop_group(ifname).await;
+    }
+}
+
+/// 启动普通 AP 近似 P2P GO（仅在网卡不支持 P2P，或 P2P 建网失败且用户允许时）。
+async fn start_ap_group(ifname: &str) -> Result<p2p_go::GroupInfo> {
+    let mut group = p2p_go::prepare_group(ifname).await;
+    // 采集模式：不真起热点，让流程走到 BLE 写凭据后超时（与之前采集一致）。
+    let capture_mode = std::env::var("MTA_SEND_CAPTURE").as_deref() == Ok("1");
+    if !capture_mode {
+        p2p_go::activate_group(&mut group).await?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    Ok(group)
 }
 
 /// 组 IP 上选一个空闲端口（让 OS 分配，返回实际端口）。
@@ -209,6 +451,7 @@ pub fn spawn(job: SendJob, events: Sender<Event>) -> std::thread::JoinHandle<()>
                     let _ = events.try_send(Event::Failed {
                         reason: format!("创建 runtime 失败: {e}"),
                     });
+                    let _ = events.try_send(Event::Finished);
                     return;
                 }
             };
@@ -217,6 +460,7 @@ pub fn spawn(job: SendJob, events: Sender<Event>) -> std::thread::JoinHandle<()>
                 let _ = events.try_send(Event::Failed {
                     reason: format!("{e:#}"),
                 });
+                let _ = events.try_send(Event::Finished);
             }
         })
         .expect("创建发送线程失败")

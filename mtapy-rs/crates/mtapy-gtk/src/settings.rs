@@ -161,12 +161,13 @@ pub fn present(ui: &Rc<Ui>) {
     send_group.set_description(Some("手机接收本机文件时的行为"));
 
     // 开关：是否允许用普通 AP 冒充 P2P GO。
-    // 默认关闭。关闭时发送流程不会扫描接收设备列表，避免让用户误以为可用。
+    // 仅在网卡不支持 P2P 时生效；支持 P2P 时发送面板会自动走 Wi-Fi Direct。
     let ap_emulation = adw::SwitchRow::new();
     ap_emulation.set_title("用普通 AP 冒充 Wi-Fi Direct GO");
     ap_emulation.set_subtitle(
-        "本机无线网卡不支持真正的 P2P 模式。开启后会创建一个普通热点近似模拟 \
-         P2P GO 把凭据交给手机——这并非真实 P2P 网络，手机端可能拒绝连接或无法识别。",
+        "仅当无线网卡不支持 Wi-Fi Direct（P2P）时使用。开启后会创建一个普通热点近似模拟 \
+         P2P GO 把凭据交给手机——这并非真实 P2P 网络，手机端可能拒绝连接或无法识别。\
+         网卡支持 P2P 时始终优先使用标准 P2P。",
     );
     ap_emulation.set_active(ui.config.borrow().ap_p2p_emulation);
     {

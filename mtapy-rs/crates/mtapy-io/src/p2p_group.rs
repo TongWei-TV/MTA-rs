@@ -12,19 +12,33 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// 持久化的分组凭据。
+/// 网卡身份（用于判断是否换了网卡，不是 GO 的实际 BSSID）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NicIdentity {
+    /// 网卡永久 MAC（`ip link` 的 `permaddr`）。P2P GO 会把接口 MAC 随机化，
+    /// 必须用永久地址判断硬件是否变化，否则每次发送都会误判换网卡。
+    pub mac: String,
+    /// 网卡接口名，仅作记录，不参与身份判断。
+    #[serde(default)]
+    pub ifname: String,
+}
+
+/// 持久化的分组配置。
+///
+/// 注意：这里**没有** GO 的实际 BSSID。GO 的实际 BSSID 是 supplicant 每次建组
+/// 随机分配的 P2P 接口地址，不跨会话复用；本文件只保存稳定的身份/凭据字段。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredGroup {
-    /// 设备级id（生成规则：进程内静态 UUID v4 的 32 位 hex，重启换新），对应 P2pInfo.id / WSS senderId。
+    /// 设备级 id：UUIDv4 hex 的前 16 字符，如 `c67802bf15cf42e0`
+    /// （= `P2pInfo.id` / WSS senderId；主广播取前 6 字符、名字帧取第 7–16 字符）。
     pub id: String,
     /// 热点名（DIRECT-xx-<主机名>）。
     pub ssid: String,
-    /// WPA2 PSK（8 位）。
-    pub psk: String,
-    /// AP 的 BSSID（物理 MAC）。
-    pub bssid: String,
     /// 工作频率（MHz）。
     pub freq: u32,
+    /// 网卡身份（永久 MAC + 接口名），用于检测是否换网卡。
+    #[serde(default)]
+    pub nic: NicIdentity,
 }
 
 /// 分组配置文件名（P2P GO 与普通 AP 共用同一份凭据）。
@@ -79,7 +93,8 @@ fn migrate_legacy(path: &Path) -> Option<StoredGroup> {
     Some(group)
 }
 
-/// 本机设备级id（生成规则：进程内静态 UUID v4 的 32 位 hex），供分组/P2pInfo 复用。
+/// 本机设备级id（生成规则：进程内静态 UUID v4 的 hex 前 16 字符，如 `c67802bf15cf42e0`），
+/// 供分组/P2pInfo 复用。
 ///
 /// 实现在 [`crate::device_id`]。注意：按真机规则该 id **不持久化**，
 /// 进程重启后会换新（与 P2pInfo.id / 主广播 / 名字帧同源）。
@@ -90,11 +105,50 @@ pub fn local_device_id() -> String {
 /// 从指定路径读取分组；格式非法/字段缺失视为不存在。
 pub fn load_from(path: &Path) -> Option<StoredGroup> {
     let text = std::fs::read_to_string(path).ok()?;
-    let g: StoredGroup = serde_json::from_str(&text).ok()?;
-    if g.id.is_empty() || g.ssid.is_empty() || g.psk.is_empty() || g.bssid.is_empty() {
+    // 新格式
+    if let Ok(g) = serde_json::from_str::<StoredGroup>(&text) {
+        if !g.id.is_empty() && !g.ssid.is_empty() && !g.nic.mac.is_empty() {
+            return Some(g);
+        }
+    }
+    // 旧格式兼容：`id` 可能是 32 位 hex 或字节数组，网卡身份可能在顶层 `bssid`。
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let id = normalize_id(v.get("id")?)?;
+    let ssid = v.get("ssid")?.as_str()?.to_string();
+    let freq = v.get("freq").and_then(|f| f.as_u64()).unwrap_or(0) as u32;
+    let nic = v
+        .get("nic")
+        .and_then(|n| serde_json::from_value::<NicIdentity>(n.clone()).ok())
+        .or_else(|| {
+            v.get("bssid").and_then(|b| b.as_str()).map(|mac| NicIdentity {
+                mac: mac.to_string(),
+                ifname: String::new(),
+            })
+        })?;
+    if id.is_empty() || ssid.is_empty() || nic.mac.is_empty() {
         return None;
     }
-    Some(g)
+    Some(StoredGroup { id, ssid, freq, nic })
+}
+
+/// 归一化设备级 id：字符串取前 16 字符；旧的字节数组按 hex 展开后取前 16 字符
+/// （恰好等于 UUID hex 的前 16 个字符）。
+fn normalize_id(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => {
+            let t: String = s.chars().take(16).collect();
+            (!t.is_empty()).then_some(t)
+        }
+        serde_json::Value::Array(a) => {
+            let mut hex = String::with_capacity(a.len() * 2);
+            for x in a {
+                hex.push_str(&format!("{:02x}", x.as_u64()? as u8));
+            }
+            let t: String = hex.chars().take(16).collect();
+            (!t.is_empty()).then_some(t)
+        }
+        _ => None,
+    }
 }
 
 /// 原子写入分组凭据到指定路径（临时文件 + rename，避免半文件）。
@@ -144,7 +198,7 @@ mod tests {
     fn device_id_is_process_stable_uuid_hex() {
         let a = local_device_id();
         assert_eq!(a, local_device_id(), "进程内应恒定");
-        assert_eq!(a.len(), 32);
+        assert_eq!(a.len(), 16, "设备级 id 是 UUID hex 的前 16 字符");
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
@@ -162,9 +216,11 @@ mod tests {
         let g = StoredGroup {
             id: "137898b99b2b4ee".into(),
             ssid: "DIRECT-91-HP".into(),
-            psk: "12345678".into(),
-            bssid: "c0:b5:d7:59:0f:cf".into(),
             freq: 2412,
+            nic: NicIdentity {
+                mac: "c0:b5:d7:59:0f:cf".into(),
+                ifname: "wlp2s0".into(),
+            },
         };
         save_to(&path, &g).unwrap();
         assert_eq!(load_from(&path), Some(g));
@@ -178,6 +234,44 @@ mod tests {
         std::fs::write(&path, "{not json").unwrap();
         assert!(load_from(&path).is_none());
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn legacy_bssid_field_is_migrated_to_nic() {
+        // 旧格式把物理 MAC 写在顶层 bssid；加载时应迁移到 nic.mac。
+        let tmp = std::env::temp_dir().join(format!("mta-group-bssid-{}", std::process::id()));
+        let path = tmp.join("mta-linux").join(GROUP_FILE_NAME);
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"id":"0123456789abcdef0123456789abcdef","ssid":"DIRECT-42-MTA-Debian","bssid":"c0:b5:d7:59:0f:cf","freq":5745}"#,
+        )
+        .unwrap();
+        let g = load_from(&path).expect("旧格式应可加载");
+        assert_eq!(g.ssid, "DIRECT-42-MTA-Debian");
+        assert_eq!(g.freq, 5745);
+        assert_eq!(g.nic.mac, "c0:b5:d7:59:0f:cf");
+        assert!(g.nic.ifname.is_empty());
+        assert_eq!(g.id, "0123456789abcdef");
+
+        // 重新保存后应写成新格式：顶层不再有 bssid
+        save_to(&path, &g).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("\"bssid\""), "新格式不应再出现 bssid: {text}");
+        assert_eq!(load_from(&path), Some(g));
+
+        // 更旧的字节数组 id 也应归一化回字符串（16 字节 → hex 前 16 字符）
+        std::fs::write(
+            &path,
+            r#"{"id":[198,120,2,191,21,207,66,224,159,152,122,24,224,189,146,120],"ssid":"DIRECT-42-MTA-Debian","freq":5180,"nic":{"mac":"c0:b5:d7:59:0f:cf","ifname":"wlp2s0"}}"#,
+        )
+        .unwrap();
+        let g2 = load_from(&path).expect("字节数组 id 应可加载");
+        assert_eq!(g2.id, "c67802bf15cf42e0");
+        assert_eq!(g2.ssid, "DIRECT-42-MTA-Debian");
+        assert_eq!(g2.nic.mac, "c0:b5:d7:59:0f:cf");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -199,11 +293,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let g = StoredGroup {
-            id: "0123456789abcdef0123456789abcdef".into(),
+            id: "0123456789abcdef".into(),
             ssid: "DIRECT-42-MTA-Debian".into(),
-            psk: "Abcd2345".into(),
-            bssid: "c0:b5:d7:59:0f:cf".into(),
             freq: 5745,
+            nic: NicIdentity {
+                mac: "c0:b5:d7:59:0f:cf".into(),
+                ifname: "wlp2s0".into(),
+            },
         };
         save_to(&old_path, &g).unwrap();
 

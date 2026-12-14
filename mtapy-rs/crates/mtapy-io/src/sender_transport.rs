@@ -37,6 +37,8 @@ pub struct SenderConfig {
     pub bind: String,
     /// 监听端口（必须和写进 P2pInfo 给手机的端口一致）。
     pub port: u16,
+    /// 用户取消发送：置位后先发 `status type=3 reason="user refuse"`，确认写出再收尾。
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// 会话事件：上报 UI（进度/完成/失败）。
@@ -47,6 +49,10 @@ pub enum SenderEvent {
     Progress { transferred: u64, total: u64 },
     Completed,
     Rejected { reason: String },
+    /// 对端报告文件未收齐（type=2，无 reason）。
+    Incomplete,
+    /// 用户主动取消发送（已发出 user refuse）。
+    Cancelled,
     Failed { reason: String },
 }
 
@@ -174,10 +180,18 @@ async fn read_http_request(stream: &mut TlsStream) -> Result<String> {
 type TlsStream = tokio_rustls::server::TlsStream<TcpStream>;
 
 async fn ws_handshake(stream: &mut TlsStream, request: &str) -> Result<()> {
+    // HTTP 头大小写不敏感：手机实际发的是小写 sec-websocket-key。
     let key = request
         .lines()
-        .find_map(|l| l.strip_prefix("Sec-WebSocket-Key:"))
-        .map(|s| s.trim().to_string())
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                let v = value.trim();
+                if v.is_empty() { None } else { Some(v.to_string()) }
+            } else {
+                None
+            }
+        })
         .ok_or_else(|| anyhow!("缺少 Sec-WebSocket-Key"))?;
     // RFC6455 规定 accept = base64(sha1(key + GUID))，手机端多数不校验，
     // 但正确实现更稳。这里用固定 GUID 计算。
@@ -206,123 +220,267 @@ fn ws_accept(key: &str) -> String {
 
 async fn serve_download(stream: &mut TlsStream, zip_data: &[u8], events: &async_channel::Sender<SenderEvent>) -> Result<()> {
     let total = zip_data.len();
-    let header = format!(
-        "HTTP/1.1 200 OK\r\n\
-         Content-Type: application/zip\r\n\
-         Content-Length: {total}\r\n\
-         Connection: close\r\n\r\n"
-    );
+    // 与真机发送端一致：chunked + application/octet-stream。
+    // 手机接收端按这个格式解析下载体，Content-Length + application/zip 会被判失败。
+    let header = "HTTP/1.1 200 OK\r\n\
+                  content-length: 0\r\n\
+                  transfer-encoding: chunked\r\n\
+                  content-type: application/octet-stream\r\n\
+                  connection: close\r\n\r\n";
     // ===== [CAP] 采集点：本机发出的 HTTP 下载响应头 + ZIP 字节 =====
     info!("[CAP][SEND-HTTP-HEAD] 本机发出下载响应头:\n{}", header);
     info!("[CAP][SEND-ZIP] 打包 ZIP 共 {} 字节，前 512 字节 hexdump:\n{}", total, hexdump(&zip_data[..total.min(512)], 32));
     stream.write_all(header.as_bytes()).await?;
     let mut sent = 0usize;
-    while sent < total {
-        let n = stream.write(&zip_data[sent..]).await?;
-        if n == 0 {
-            return Err(anyhow!("下载连接被对端关闭"));
-        }
-        sent += n;
+    for chunk in zip_data.chunks(8192) {
+        stream
+            .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+            .await?;
+        stream.write_all(chunk).await?;
+        stream.write_all(b"\r\n").await?;
+        sent += chunk.len();
         let _ = events.try_send(SenderEvent::Progress {
             transferred: sent as u64,
             total: total as u64,
         });
     }
+    stream.write_all(b"0\r\n\r\n").await?;
     stream.flush().await?;
+    // 显式关闭 TLS 连接，让对端立即看到 EOF；只 drop 不保证发出 close_notify。
+    let _ = stream.shutdown().await;
+    info!("[SEND] ZIP 下载完成，chunked 已发送 {} 字节", total);
     Ok(())
 }
 
 // ==================== 会话主流程 ====================
 
-/// 运行一次发送会话：监听 → 多连接（WS + HTTPS 下载）→ 协议握手 → 收 status。
-pub async fn serve_session(
-    config: SenderConfig,
-    events: async_channel::Sender<SenderEvent>,
-) -> Result<()> {
+/// 一次发送会话的最终结果（由 WS 任务回报给监听循环）。
+#[derive(Debug, Clone)]
+enum SessionOutcome {
+    Completed,
+    Rejected(String),
+    Incomplete,
+    Cancelled,
+    Failed(String),
+}
+
+fn emit_outcome(events: &async_channel::Sender<SenderEvent>, outcome: SessionOutcome) {
+    let ev = match outcome {
+        SessionOutcome::Completed => SenderEvent::Completed,
+        SessionOutcome::Rejected(reason) => SenderEvent::Rejected {
+            reason: if reason.trim().is_empty() {
+                "user refuse".into()
+            } else {
+                reason
+            },
+        },
+        SessionOutcome::Incomplete => SenderEvent::Incomplete,
+        SessionOutcome::Cancelled => SenderEvent::Cancelled,
+        SessionOutcome::Failed(reason) => SenderEvent::Failed { reason },
+    };
+    let _ = events.try_send(ev);
+}
+
+/// 预先准备好的发送服务：ZIP 已打包、端口已监听、TLS 已就绪。
+///
+/// 拆出来的原因：手机拿到 P2pInfo 后可能**立刻**连接，服务必须已经处于监听状态。
+/// 打包大文件（`zip_store`）耗时不可忽略，所以要在写凭据之前把服务准备好。
+pub struct PreparedSession {
+    listener: TcpListener,
+    acceptor: Arc<TlsAcceptor>,
+    zip_data: Arc<Vec<u8>>,
+    port: u16,
+}
+
+impl PreparedSession {
+    /// 实际监听端口（写进 P2pInfo 的 `port` 必须是它）。
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+/// 打包 + 监听 + 准备 TLS，但不开始等待连接。
+pub async fn prepare_session(config: &SenderConfig) -> Result<PreparedSession> {
     let zip_data = Arc::new(zip_store(&config.files)?);
     // 监听所有接口，避免手机连到热点后拿到 10.42.0.x 地址却连不上绑定在单一 IP 的端口。
     let listener = TcpListener::bind(format!("0.0.0.0:{}", config.port))
         .await
         .context(format!("监听 P2P 端口 0.0.0.0:{} 失败", config.port))?;
     let port = listener.local_addr()?.port();
-    let _ = events.try_send(SenderEvent::Started { port });
-    info!("[SEND] 监听 0.0.0.0:{}（P2P 网卡 {}）等待手机连接", port, config.bind);
-
     let acceptor = Arc::new(TlsAcceptor::from(Arc::new(tls_config()?)));
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+    info!(
+        "[SEND] 已监听 0.0.0.0:{}（P2P 网卡 {}），等待手机连接",
+        port, config.bind
+    );
+    Ok(PreparedSession {
+        listener,
+        acceptor,
+        zip_data,
+        port,
+    })
+}
+
+/// 用已准备好的服务跑完一次发送会话：多连接（WS + HTTPS 下载）→ 协议握手 → 收 status。
+pub async fn run_session(
+    prepared: PreparedSession,
+    config: SenderConfig,
+    events: async_channel::Sender<SenderEvent>,
+) -> Result<()> {
+    let PreparedSession {
+        listener,
+        acceptor,
+        zip_data,
+        port,
+    } = prepared;
+    let _ = events.try_send(SenderEvent::Started { port });
+    // WS 任务通过这个通道回报最终结果；监听循环据此结束，而不是傻等 180s。
+    let (done_tx, done_rx) = async_channel::bounded::<SessionOutcome>(4);
+    // 下载任务完成信号：手机可能收完文件但不回 status，不能死等 180s。
+    let (dl_tx, dl_rx) = async_channel::bounded::<()>(1);
+    let ws_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // 等待首连接的超时：一旦 WS 建立，后续由 handle_ws 自己管理超时和取消。
+    let accept_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+    // 每 5s 记录一次 GO 接口的关联设备数，区分「手机没连热点」还是「连上了没 DHCP/TCP」。
+    let mut next_station_report = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut download_done_at: Option<tokio::time::Instant> = None;
+    let final_outcome: Option<SessionOutcome>;
+
     loop {
-        if tokio::time::Instant::now() > deadline {
+        if config.cancel.load(std::sync::atomic::Ordering::SeqCst)
+            && !ws_active.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            final_outcome = Some(SessionOutcome::Cancelled);
             break;
         }
-        let (tcp, peer) = match tokio::time::timeout(
-            std::time::Duration::from_secs(120),
-            listener.accept(),
-        )
-        .await
+        // 下载完成但手机没回 status：给 500ms 宽限，之后按成功收尾。
+        if let Some(at) = download_done_at {
+            if at.elapsed() >= std::time::Duration::from_millis(500) {
+                final_outcome = Some(SessionOutcome::Completed);
+                break;
+            }
+        }
+        if tokio::time::Instant::now() >= accept_deadline
+            && !ws_active.load(std::sync::atomic::Ordering::SeqCst)
         {
-            Ok(Ok(v)) => {
-                info!("[SEND] 收到 TCP 连接来自 {}", v.1);
-                v
+            final_outcome = Some(SessionOutcome::Failed(
+                "等待手机连接超时：手机需连上热点后由互传 App 连接本机 WSS，\
+                 手动连 WiFi 不会自动触发（请确认互传 App 处于接收界面）"
+                    .into(),
+            ));
+            break;
+        }
+
+        tokio::select! {
+            biased;
+            done = done_rx.recv() => {
+                final_outcome = Some(done.unwrap_or_else(|_| {
+                    SessionOutcome::Failed("会话通道意外关闭".into())
+                }));
+                break;
             }
-            Ok(Err(e)) => return Err(e).context("accept 失败"),
-            Err(_) => {
-                return Err(anyhow!(
-                    "等待手机连接超时：手机需连上热点后由互传 App 连接本机 WSS，\
-                     手动连 WiFi 不会自动触发（请确认互传 App 处于接收界面）"
-                ))
+            _ = dl_rx.recv() => {
+                download_done_at = Some(tokio::time::Instant::now());
+                info!("[SEND] 下载完成，等待手机 status（最多 500ms）");
             }
-        };
-        let acceptor = acceptor.clone();
-        let zip_data = zip_data.clone();
-        let events = events.clone();
-        let config = config.clone();
-        tokio::spawn(async move {
-            let mut stream = match acceptor.accept(tcp).await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("[SEND] TLS 握手失败 ({peer}): {e}");
-                    return;
-                }
-            };
-            let request = match read_http_request(&mut stream).await {
-                Ok(r) => r,
-                Err(e) => {
-                    warn!("[SEND] HTTP 请求头读取失败: {e}");
-                    return;
-                }
-            };
-            // ===== [CAP] 采集点：本机收到的 HTTP 请求头（手机 WS 握手 / 下载请求）=====
-            info!("[CAP][SEND-HTTP-RECV] 手机发来请求头:\n{}", request);
-            let first_line = request.lines().next().unwrap_or("");
-            info!("[SEND] HTTP {first_line}");
-            if first_line.starts_with("GET /websocket") {
-                if let Err(e) = handle_ws(&mut stream, &request, &config, &events).await {
-                    warn!("[SEND] WS 会话失败: {e:#}");
-                    let _ = events.try_send(SenderEvent::Failed { reason: format!("{e:#}") });
-                }
-            } else if first_line.contains("/download") {
-                if let Err(e) = serve_download(&mut stream, &zip_data, &events).await {
-                    warn!("[SEND] 下载失败: {e:#}");
-                }
-            } else {
-                let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-                let _ = stream.write_all(resp.as_bytes()).await;
+            accepted = listener.accept() => {
+                let (tcp, peer) = match accepted {
+                    Ok(v) => {
+                        info!("[SEND] 收到 TCP 连接来自 {}", v.1);
+                        v
+                    }
+                    Err(e) => return Err(e).context("accept 失败"),
+                };
+                let acceptor = acceptor.clone();
+                let zip_data = zip_data.clone();
+                let events = events.clone();
+                let config = config.clone();
+                let done_tx = done_tx.clone();
+                let dl_tx = dl_tx.clone();
+                let ws_active = ws_active.clone();
+                tokio::spawn(async move {
+                    let mut stream = match acceptor.accept(tcp).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            warn!("[SEND] TLS 握手失败 ({peer}): {e}");
+                            return;
+                        }
+                    };
+                    let request = match read_http_request(&mut stream).await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            warn!("[SEND] HTTP 请求头读取失败: {e}");
+                            return;
+                        }
+                    };
+                    // ===== [CAP] 采集点：本机收到的 HTTP 请求头（手机 WS 握手 / 下载请求）=====
+                    info!("[CAP][SEND-HTTP-RECV] 手机发来请求头:\n{}", request);
+                    let first_line = request.lines().next().unwrap_or("");
+                    info!("[SEND] HTTP {first_line}");
+                    if first_line.starts_with("GET /websocket") {
+                        ws_active.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let outcome = match handle_ws(
+                            &mut stream,
+                            &request,
+                            &config,
+                            &events,
+                        )
+                        .await
+                        {
+                            Ok(o) => o,
+                            Err(e) => {
+                                warn!("[SEND] WS 会话失败: {e:#}");
+                                SessionOutcome::Failed(format!("{e:#}"))
+                            }
+                        };
+                        ws_active.store(false, std::sync::atomic::Ordering::SeqCst);
+                        let _ = done_tx.send(outcome).await;
+                    } else if first_line.contains("/download") {
+                        if let Err(e) = serve_download(&mut stream, &zip_data, &events).await {
+                            warn!("[SEND] 下载失败: {e:#}");
+                        } else {
+                            let _ = dl_tx.try_send(());
+                        }
+                    } else {
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
             }
-        });
-        // 会话结束由 WS 任务通过 events 通知；这里简单地在收到 Completed/Rejected/Failed
-        // 后停止接受新连接（由 UI 层读取 events 决定）。为简化，单次传输只接受首个
-        // WS + 首个下载连接后立即返回由上层控制。
+            _ = tokio::time::sleep_until(next_station_report) => {
+                log_station_state().await;
+                next_station_report = tokio::time::Instant::now()
+                    + std::time::Duration::from_secs(5);
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
+                // 轮询取消标志（AtomicBool 不能直接 select）。
+            }
+        }
+    }
+
+    if let Some(outcome) = final_outcome {
+        emit_outcome(&events, outcome);
     }
     Ok(())
 }
 
+/// 一次性跑完整个发送会话（等价于 `prepare_session` + `run_session`）。
+pub async fn serve_session(
+    config: SenderConfig,
+    events: async_channel::Sender<SenderEvent>,
+) -> Result<()> {
+    let prepared = prepare_session(&config).await?;
+    run_session(prepared, config, events).await
+}
+
 /// 处理一条 WSS 连接：握手 + 状态机消息往返。
+///
+/// 返回最终结果；监听循环负责转换成对 UI 的事件。
 async fn handle_ws(
     stream: &mut TlsStream,
     request: &str,
     config: &SenderConfig,
     events: &async_channel::Sender<SenderEvent>,
-) -> Result<()> {
+) -> Result<SessionOutcome> {
     ws_handshake(stream, request).await?;
     let mut protocol = SenderProtocol::new();
     if let Step::SendVersion { raw, .. } = protocol.start() {
@@ -332,18 +490,70 @@ async fn handle_ws(
         if let Some(v) = mtapy_core::parse_msg(&raw).and_then(|m| m.payload) {
             info!("[CAP][SEND-WS-MSG] payload 全部字段(含未知):\n{}", json_fields(&v));
         }
-        stream.write_all(&make_frame(0x1, raw.as_bytes(), false)).await?;
-        stream.flush().await?;
+        write_text(stream, &raw).await?;
     }
+
+    const REQUEST_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+    const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+    let mut task_id: Option<String> = None;
+    let mut request_sent_at: Option<tokio::time::Instant> = None;
+    let mut request_acked = false;
+    let mut last_rx = tokio::time::Instant::now();
+
     loop {
-        let (fin, opcode, payload) = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            read_frame(stream),
-        )
-        .await
-        .map_err(|_| anyhow!("等待对端消息超时"))??;
+        // 用户取消：按拆包规则先发 type=3 reason="user refuse"，确认写出后再收尾。
+        if config
+            .cancel
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            if let Some(tid) = task_id.as_deref() {
+                let raw = protocol.make_status(tid, 3, Some("user refuse"));
+                info!("[CAP][SEND-WS-MSG] 用户取消，本机发出 status: {raw}");
+                write_text(stream, &raw).await?;
+            }
+            let _ = stream.shutdown().await;
+            return Ok(SessionOutcome::Cancelled);
+        }
+
+        if let Some(sent) = request_sent_at {
+            if !request_acked && sent.elapsed() >= REQUEST_ACK_TIMEOUT {
+                if let Some(tid) = task_id.as_deref() {
+                    let raw = protocol.make_status(tid, 3, Some("no response"));
+                    info!("[CAP][SEND-WS-MSG] sendRequest 等待超时，本机发出 status: {raw}");
+                    let _ = write_text(stream, &raw).await;
+                }
+                let _ = stream.shutdown().await;
+                return Ok(SessionOutcome::Failed(
+                    "等待手机确认 sendRequest 超时（no response）".into(),
+                ));
+            }
+        }
+        if request_acked && last_rx.elapsed() >= IDLE_TIMEOUT {
+            if let Some(tid) = task_id.as_deref() {
+                let raw = protocol.make_status(tid, 3, Some("no response"));
+                info!("[CAP][SEND-WS-MSG] 等待 status 超时，本机发出 status: {raw}");
+                let _ = write_text(stream, &raw).await;
+            }
+            let _ = stream.shutdown().await;
+            return Ok(SessionOutcome::Failed(
+                "等待手机回报传输结果超时（no response）".into(),
+            ));
+        }
+
+        let frame =
+            tokio::time::timeout(std::time::Duration::from_secs(1), read_frame(stream)).await;
+        let (fin, opcode, payload) = match frame {
+            Err(_) => continue, // 1s 轮询：检查取消/超时
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                let _ = stream.shutdown().await;
+                return Ok(SessionOutcome::Failed(format!("读取对端消息失败: {e:#}")));
+            }
+        };
+        last_rx = tokio::time::Instant::now();
         if opcode == 0x8 {
-            break;
+            let _ = stream.shutdown().await;
+            return Ok(SessionOutcome::Failed("对端关闭了传输连接".into()));
         }
         if opcode != 0x1 && opcode != 0x0 || !fin {
             continue;
@@ -395,28 +605,39 @@ async fn handle_ws(
                 if let Some(v) = mtapy_core::parse_msg(&raw).and_then(|m| m.payload) {
                     info!("[CAP][SEND-WS-MSG] payload 全部字段(含未知):\n{}", json_fields(&v));
                 }
-                stream.write_all(&make_frame(0x1, raw.as_bytes(), false)).await?;
-                stream.flush().await?;
+                write_text(stream, &raw).await?;
+                task_id = Some(config.task_id.clone());
+                request_sent_at = Some(tokio::time::Instant::now());
                 let _ = events.try_send(SenderEvent::RequestSent);
             }
-            Step::WaitForDownload => info!("[SEND] sendRequest 已 ACK，等待手机下载"),
+            Step::WaitForDownload => {
+                request_acked = true;
+                request_sent_at = None;
+                info!("[SEND] sendRequest 已 ACK，等待手机下载");
+            }
             Step::AckUnknown { id, name } => {
                 let ack = protocol.ack_for(id, &name);
-                stream.write_all(&make_frame(0x1, ack.as_bytes(), false)).await?;
-                stream.flush().await?;
+                write_text(stream, &ack).await?;
             }
             Step::Done { state, reason } => {
-                let _ = events.try_send(match state {
-                    State::Completed => SenderEvent::Completed,
-                    State::Rejected => SenderEvent::Rejected { reason },
-                    _ => SenderEvent::Failed { reason },
+                let _ = stream.shutdown().await;
+                return Ok(match state {
+                    State::Completed => SessionOutcome::Completed,
+                    State::Rejected => SessionOutcome::Rejected(reason),
+                    State::Incomplete => SessionOutcome::Incomplete,
+                    _ => SessionOutcome::Failed(reason),
                 });
-                break;
             }
             Step::Ignore | Step::SendVersion { .. } | Step::SendRequest { .. } => {}
         }
     }
-    let _ = stream.shutdown().await;
+}
+
+async fn write_text(stream: &mut TlsStream, raw: &str) -> Result<()> {
+    stream
+        .write_all(&make_frame(0x1, raw.as_bytes(), false))
+        .await?;
+    stream.flush().await?;
     Ok(())
 }
 
@@ -506,6 +727,7 @@ mod tests {
             sender_name: "test-host".into(),
             bind: "127.0.0.1".into(),
             port: test_port,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let server = tokio::spawn(async move {
             // serve_session 只返回连接循环；测试里直接驱动直到超时。
@@ -584,5 +806,48 @@ mod tests {
             ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
+    }
+}
+
+/// 记录 P2P GO 接口当前的关联设备，用于区分「手机没连上热点」与「连上了但没发起业务连接」。
+async fn log_station_state() {
+    let devs = match tokio::process::Command::new("/usr/sbin/iw")
+        .arg("dev")
+        .output()
+        .await
+    {
+        Ok(o) => o,
+        Err(_) => return,
+    };
+    let text = String::from_utf8_lossy(&devs.stdout).to_string();
+    let ifaces: Vec<String> = text
+        .lines()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("Interface ")?;
+            rest.starts_with("p2p-").then(|| rest.trim().to_string())
+        })
+        .collect();
+    if ifaces.is_empty() {
+        info!("[SEND] 等待中：未找到 P2P GO 接口（GO 可能已拆除）");
+        return;
+    }
+    for ifname in ifaces {
+        let out = tokio::process::Command::new("/usr/sbin/iw")
+            .args(["dev", &ifname, "station", "dump"])
+            .output()
+            .await;
+        let stations: Vec<String> = out
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("Station ").map(|a| a.trim().to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if stations.is_empty() {
+            info!("[SEND] 等待中：GO 接口 {ifname} 暂无手机接入（手机还没连上热点）");
+        } else {
+            info!("[SEND] 等待中：GO 接口 {ifname} 已接入 {stations:?}（等 DHCP 与 TCP 连接）");
+        }
     }
 }

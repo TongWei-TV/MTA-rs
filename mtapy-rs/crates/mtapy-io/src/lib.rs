@@ -17,6 +17,7 @@ pub mod device_id;
 pub mod events;
 pub mod gatt;
 pub mod p2p_go;
+pub mod p2p_helper;
 pub mod scan;
 pub mod sender_transport;
 pub mod wifi;

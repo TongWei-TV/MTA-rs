@@ -36,6 +36,8 @@ pub struct FoundDevice {
     pub brand: Option<u8>,
     /// 能力 flags（UUID 高字节）：bit0=5G、bit1=加密；None = 未解析到。
     pub flags: Option<u8>,
+    /// 名字帧里的设备 ID 前缀（10 个 hex 字符）；用来合并同一台手机的多个 BLE 随机地址。
+    pub id: Option<String>,
 }
 
 impl FoundDevice {
@@ -46,6 +48,7 @@ impl FoundDevice {
             rssi,
             brand: None,
             flags: None,
+            id: None,
         }
     }
 
@@ -128,6 +131,7 @@ async fn inspect_device(
     let mut name = None;
     let mut brand = None;
     let mut flags = None;
+    let mut dev_id: Option<String> = None;
     if let Some(sd) = dev.service_data().await.ok().flatten() {
         // 按 UUID 尾号排序，保证解析顺序稳定。
         let mut entries: Vec<_> = sd.into_iter().collect();
@@ -171,6 +175,16 @@ async fn inspect_device(
                     name = Some(n);
                 }
             }
+            // 名字帧布局：10B ASCII 设备 ID 前缀 + 15B 名称 + 2B 标志。
+            if dev_id.is_none() && data.len() >= 25 {
+                let prefix: String = data[..10]
+                    .iter()
+                    .map(|b| if (0x20..0x7f).contains(b) { *b as char } else { '\0' })
+                    .collect();
+                if prefix.chars().all(|c| c.is_ascii_hexdigit()) {
+                    dev_id = Some(prefix.to_ascii_lowercase());
+                }
+            }
         }
     }
 
@@ -190,6 +204,7 @@ async fn inspect_device(
     let mut found = FoundDevice::new(addr.to_string(), name, rssi);
     found.brand = brand;
     found.flags = flags;
+    found.id = dev_id;
     Some(found)
 }
 
@@ -304,8 +319,12 @@ async fn scan_devices(
             Some(evt) = events.next() => {
                 if let AdapterEvent::DeviceAdded(addr) = evt {
                     if let Some(d) = inspect_device(&adapter, addr, &own_name, &mut logged_sd).await {
-                        let changed = devices.get(&d.address) != Some(&d);
-                        devices.insert(d.address.clone(), d);
+                        // 同一台手机 BLE 随机地址会变，BlueZ 会保留新旧两个 Device。
+                        // 名字帧里的设备 ID 相同 → 用 ID 作主键，只留最新地址，
+                        // 否则列表出现两台同名设备、点旧地址必然连不上（真机踩过）。
+                        let key = d.id.clone().unwrap_or_else(|| d.address.clone());
+                        let changed = devices.get(&key) != Some(&d);
+                        devices.insert(key, d);
                         if changed {
                             emit(&mut last_emit, &devices, &tx);
                         }
