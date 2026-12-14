@@ -246,20 +246,20 @@ pub fn startup_error(app: &gtk::Application, message: &str) {
     app.send_notification(Some("mta-error"), &n);
 }
 
-/// 广播注册失败：指导用户手动关开蓝牙，程序会自动重试。
-pub fn adv_retry(app: &gtk::Application) {
-    let n = gio::Notification::new("蓝牙广播未启动");
-    n.set_body(Some(
-        "请在系统设置里把蓝牙开关关闭再打开，程序会自动重试。\n\
-         仍失败再执行：sudo systemctl restart bluetooth",
-    ));
+/// 广播注册失败/蓝牙广播丢失：带「重置蓝牙」操作按钮的系统通知。
+/// 点按钮走 app.reset-bluetooth action（root helper + polkit 授权，
+/// 优先只清理本应用残留，必要时重启蓝牙服务）。
+pub fn bluetooth_retry_notification(app: &gtk::Application, title: &str, body: &str) {
+    let n = gio::Notification::new(title);
+    n.set_body(Some(body));
     n.set_priority(gio::NotificationPriority::High);
     n.set_icon(&themed("bluetooth-disabled-symbolic"));
-    app.send_notification(Some("mta-adv-retry"), &n);
+    n.add_button_with_target_value("重置蓝牙", "app.reset-bluetooth", None);
+    app.send_notification(Some("mta-bt-reset"), &n);
 }
 
 pub fn adv_restored(app: &gtk::Application) {
-    app.withdraw_notification("mta-adv-retry");
+    app.withdraw_notification("mta-bt-reset");
 }
 
 /// 退出/关机前清掉可能残留的错误通知。
@@ -270,23 +270,15 @@ pub fn withdraw_all(app: &gtk::Application) {
         "mta-bt",
         "mta-bt-error",
         "mta-adv-retry",
+        "mta-bt-reset",
     ] {
         app.withdraw_notification(id);
     }
 }
 
-pub fn ble_lost(app: &gtk::Application) {
-    let n = gio::Notification::new("蓝牙广播已丢失");
-    n.set_body(Some(
-        "手机将搜不到本机。退出后重新打开应用；若仍不行：sudo systemctl restart bluetooth",
-    ));
-    n.set_priority(gio::NotificationPriority::High);
-    n.set_icon(&themed("bluetooth-disabled-symbolic"));
-    app.send_notification(Some("mta-ble"), &n);
-}
-
 pub fn ble_restored(app: &gtk::Application) {
     app.withdraw_notification("mta-ble");
+    app.withdraw_notification("mta-bt-reset");
 }
 
 pub fn bluetooth_blocked(app: &gtk::Application) {
@@ -303,6 +295,20 @@ pub fn bluetooth_blocked(app: &gtk::Application) {
 
 pub fn bluetooth_unblocked(app: &gtk::Application) {
     app.withdraw_notification("mta-bt");
+}
+
+/// 蓝牙重置失败：提示用户仍需手动执行。
+pub fn bluetooth_reset_failed(app: &gtk::Application, reason: &str) {
+    let n = gio::Notification::new("重置蓝牙失败");
+    let mut body = reason.to_string();
+    if body.chars().count() > 300 {
+        body = body.chars().take(300).collect::<String>() + "…";
+    }
+    body.push_str("\n可先检查蓝牙开关，或手动执行：sudo systemctl try-restart bluetooth");
+    n.set_body(Some(&body));
+    n.set_priority(gio::NotificationPriority::High);
+    n.set_icon(&themed("dialog-warning-symbolic"));
+    app.send_notification(Some("mta-bt-error"), &n);
 }
 
 pub fn unblock_failed(app: &gtk::Application, reason: &str) {

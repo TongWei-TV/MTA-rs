@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod gnome_rfkill;
+pub mod logging;
 pub mod notify;
 pub mod send_panel;
 pub mod settings;
@@ -25,7 +26,8 @@ pub const APP_ID: &str = "io.github.mtalinux.MtaLinux";
 pub const APP_NAME: &str = "MTA 互传";
 
 pub fn run() -> glib::ExitCode {
-    init_tracing();
+    // 日志最早初始化；级别取配置（RUST_LOG 环境变量可覆盖）。
+    let log_handle = logging::init(config::load().log_level);
 
     // 把网络能力提升到 ambient set：P2P GO 要 spawn `ip` / `dnsmasq` 子进程，
     // 文件能力不跨 execve，只有 ambient 能被非特权子进程继承。
@@ -59,7 +61,7 @@ pub fn run() -> glib::ExitCode {
         None,
     );
 
-    let ui = Rc::new(Ui::new(app.clone()));
+    let ui = Rc::new(Ui::new(app.clone(), log_handle));
 
     {
         // GApplication 关闭时兜底：标记退出并清掉错误通知，
@@ -100,51 +102,6 @@ pub fn run() -> glib::ExitCode {
     app.run()
 }
 
-fn init_tracing() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    // 同时把日志写到 ~/mta-linux.log（截断），方便真机采集后回传分析。
-    let log_path = std::env::var("MTA_LOG_FILE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::env::var("HOME")
-                .map(|h| std::path::PathBuf::from(h).join("mta-linux.log"))
-                .unwrap_or_else(|_| std::path::PathBuf::from("mta-linux.log"))
-        });
-    let file = std::sync::Arc::new(std::sync::Mutex::new(std::fs::File::create(&log_path).ok()));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .with_ansi(false)
-        .with_writer(move || TeeWriter {
-            file: file.clone(),
-        })
-        .try_init();
-    tracing::info!("日志写入 {}", log_path.display());
-}
-
-/// MakeWriter 返回的 Writer：同时写文件和 stderr（拥有 Arc，无借用生命周期）。
-struct TeeWriter {
-    file: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
-}
-impl std::io::Write for TeeWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Some(f) = self.file.lock().unwrap().as_mut() {
-            let _ = std::io::Write::write_all(f, buf);
-        }
-        let mut e = std::io::stderr();
-        std::io::Write::write_all(&mut e, buf)?;
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        if let Some(f) = self.file.lock().unwrap().as_mut() {
-            let _ = std::io::Write::flush(f);
-        }
-        std::io::Write::flush(&mut std::io::stderr())
-    }
-}
-
-
 pub struct Ui {
     pub app: gtk::Application,
     pub config: RefCell<config::Config>,
@@ -179,10 +136,12 @@ pub struct Ui {
     shutdown_sub: RefCell<Option<gio::SignalSubscription>>,
     hold_guard: RefCell<Option<gio::ApplicationHoldGuard>>,
     events_tx: async_channel::Sender<Event>,
+    /// 运行时日志级别切换句柄（设置窗口使用）。
+    pub log_handle: logging::LogHandle,
 }
 
 impl Ui {
-    fn new(app: gtk::Application) -> Self {
+    fn new(app: gtk::Application, log_handle: logging::LogHandle) -> Self {
         let cfg = config::load();
         let (events_tx, events_rx) = async_channel::unbounded();
         let (cmd_tx, _cmd_rx) = async_channel::unbounded();
@@ -330,6 +289,7 @@ impl Ui {
             shutdown_sub: RefCell::new(None),
             hold_guard: RefCell::new(None),
             events_tx,
+            log_handle,
         }
     }
 
@@ -486,6 +446,12 @@ impl Ui {
         }
         {
             let ui = self.clone();
+            let action = gio::SimpleAction::new("reset-bluetooth", None);
+            action.connect_activate(move |_, _| ui.request_reset_bluetooth());
+            app.add_action(&action);
+        }
+        {
+            let ui = self.clone();
             add_string_action(&app, "reject-transfer", move |task_id| {
                 let _ = ui.cmd_tx.borrow().try_send(Command::Decide {
                     task_id: task_id.to_string(),
@@ -594,6 +560,7 @@ impl Ui {
                     UiCommand::OpenFolder => ui.open_download_dir(),
                     UiCommand::Settings => settings::present(&ui),
                     UiCommand::UnblockBluetooth => ui.request_unblock(),
+                    UiCommand::ResetBluetooth => ui.request_reset_bluetooth(),
                     UiCommand::Quit => ui.quit(),
                 }
             }
@@ -693,7 +660,12 @@ impl Ui {
                             attention: true,
                         });
                         if prev != Some(0) {
-                            notify::ble_lost(&self.app);
+                            notify::bluetooth_retry_notification(
+                                &self.app,
+                                "蓝牙广播已丢失",
+                                "手机将搜不到本机。可点通知里的「重置蓝牙」按钮（需管理员授权，\
+                                 会短暂断开其他蓝牙设备），或手动关闭再打开蓝牙。",
+                            );
                         }
                     }
                     Some(n) if n > 1 => {
@@ -737,11 +709,18 @@ impl Ui {
                     .unwrap_or(true);
                 if notify_now {
                     self.adv_notify_at.set(Some(now));
-                    notify::adv_retry(&self.app);
+                    notify::bluetooth_retry_notification(
+                        &self.app,
+                        "蓝牙广播未启动",
+                        "请在系统设置里把蓝牙开关关闭再打开，程序会自动重试。\n\
+                         若仍失败，可点通知里的「重置蓝牙」按钮（需管理员授权，\
+                         必要时会重启蓝牙服务，其他蓝牙设备可能短暂断开）。",
+                    );
                 }
                 self.push_tray(TrayState {
                     headline: "蓝牙广播未启动".into(),
-                    detail: "请手动关闭再打开蓝牙；程序会自动重试".into(),
+                    detail: "请手动关闭再打开蓝牙；程序会自动重试；\
+                             仍失败可点通知里的「重置蓝牙」".into(),
                     attention: true,
                 });
                 tracing::warn!("[ADV] {message}");
@@ -967,6 +946,36 @@ impl Ui {
         if let Err(e) = std::process::Command::new("xdg-open").arg(&dir).spawn() {
             tracing::warn!("打开目录失败 {}: {e}", dir.display());
         }
+    }
+
+    /// 蓝牙复位入口：由「重置蓝牙」系统通知按钮触发。
+    /// 调用 root helper（系统 D-Bus + polkit 授权），优先只注销 MTA 自己的
+    /// 广播/GATT，必要时才 try-restart bluetoothd；授权弹窗由系统统一处理。
+    pub fn request_reset_bluetooth(self: &Rc<Self>) {
+        let ui = self.clone();
+        // D-Bus 调用 + polkit 可能弹密码框，阻塞；放到后台线程执行。
+        // gtk::Application 非 Send，不能进线程：用 async_channel 把结果传回主线程。
+        tracing::info!("[SVC] 收到蓝牙复位请求，调用 root helper（polkit 可能弹窗）");
+        let (tx, rx) = async_channel::bounded::<Result<String, String>>(1);
+        glib::spawn_future_local(async move {
+            if let Ok(result) = rx.recv().await {
+                match result {
+                    Ok(summary) => {
+                        tracing::info!("[SVC] 蓝牙复位结果: {summary}");
+                        tracing::info!("[SVC] 蓝牙服务已重置，接收服务会自动重试广播注册");
+                        notify::adv_restored(&ui.app);
+                    }
+                    Err(e) => {
+                        tracing::warn!("[SVC] 蓝牙重置失败: {e}");
+                        notify::bluetooth_reset_failed(&ui.app, &e);
+                    }
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            // send() 是 async，必须用 send_blocking 才能真的把结果送回主线程。
+            let _ = tx.send_blocking(gnome_rfkill::reset_bluetooth());
+        });
     }
 
     pub fn quit(self: &Rc<Self>) {

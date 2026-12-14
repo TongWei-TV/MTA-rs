@@ -17,7 +17,9 @@ use tracing::{info, warn};
 use zbus::fdo::{PropertiesChangedArgs, PropertiesProxy};
 
 use mtapy_io::events::{AskFn, SessionCtl, SessionEvent};
-use mtapy_io::{ensure_connectable, register_advertisement, register_gatt, AdvProfile};
+use mtapy_io::{
+    cleanup_stale, ensure_connectable, register_advertisement, register_gatt, AdvProfile,
+};
 
 /// 用户在通知里不理会时，超过这个时间按拒绝处理。
 pub const ASK_TIMEOUT: Duration = Duration::from_secs(120);
@@ -144,10 +146,19 @@ pub async fn run(
 
     if let Some(n) = advertising_instances(&conn).await {
         if n > 0 {
-            warn!(
-                "[BLE] 启动前已有 {n} 个广播实例（上次运行的泄漏）。\
-                 手机若搜不到，先 sudo systemctl restart bluetooth"
-            );
+            warn!("[BLE] 启动前检测到 {n} 个广播实例，尝试清理本应用的残留…");
+            // 只注销我们自己的对象路径（上一实例注册的同一路径），不碰别的应用。
+            cleanup_stale(&conn).await;
+            if let Some(after) = advertising_instances(&conn).await {
+                if after > 0 {
+                    warn!(
+                        "[BLE] 清理后仍有 {after} 个广播实例（属于其他应用或未清理成功）；\
+                         若注册失败，请在系统设置里关闭再打开蓝牙"
+                    );
+                } else {
+                    info!("[BLE] 残留广播已清理，ActiveInstances = 0");
+                }
+            }
         }
     }
 

@@ -25,7 +25,8 @@ pub mod wsframe;
 pub mod wss;
 
 pub use advertising::{
-    ensure_connectable, make_main_service_data, make_scan_service_data, register_advertisement,
+    cleanup_stale, ensure_connectable, make_main_service_data, make_scan_service_data,
+    register_advertisement,
 };
 // AdvProfile 定义在 mtapy-core，通过下面的 `pub use mtapy_core::*` 已导出。
 pub use events::{AskFn, FileMeta, SessionCtl, SessionEvent};

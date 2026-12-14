@@ -7,6 +7,7 @@ use gtk::gio;
 use mtapy_core::system_device_name;
 use mtapy_receiver::Command;
 
+use crate::config::LogLevel;
 use crate::Ui;
 
 #[allow(deprecated)]
@@ -153,6 +154,43 @@ pub fn present(ui: &Rc<Ui>) {
         });
     }
     group.add(&autostart);
+
+    // 日志级别：即时生效，无需重启。写入 ~/mta-linux.log（本地时区时间戳）。
+    let log_row = adw::ComboRow::new();
+    log_row.set_title("日志级别");
+    log_row.set_subtitle("控制写入 ~/mta-linux.log 的详细程度；调试用 debug，平时 info 即可");
+    let log_strings = gtk::StringList::new(&[]);
+    for level in LogLevel::ALL {
+        log_strings.append(level.label());
+    }
+    log_row.set_model(Some(&log_strings));
+    let current_log = LogLevel::ALL
+        .iter()
+        .position(|l| *l == ui.config.borrow().log_level)
+        .unwrap_or(2) as u32;
+    log_row.set_selected(current_log);
+    {
+        let ui = ui.clone();
+        log_row.connect_selected_notify(move |row| {
+            let Some(level) = LogLevel::ALL.get(row.selected() as usize).copied() else {
+                return;
+            };
+            if level == ui.config.borrow().log_level {
+                return;
+            }
+            ui.config.borrow_mut().log_level = level;
+            {
+                let cfg = ui.config.borrow();
+                if let Err(e) = crate::config::save(&cfg) {
+                    tracing::warn!("保存配置失败: {e}");
+                }
+            }
+            ui.log_handle.set_level(level);
+            tracing::info!("[SETTINGS] 日志级别 = {level}（立即生效）");
+        });
+    }
+    group.add(&log_row);
+
     page.add(&group);
 
     // ---- 发送 ----

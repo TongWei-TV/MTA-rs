@@ -1,0 +1,17 @@
+[Unit]
+Description=MTA-Linux Bluetooth reset helper (root)
+After=dbus.service bluetooth.service
+Wants=bluetooth.service
+
+[Service]
+Type=dbus
+BusName=io.github.mtalinux.BluetoothReset
+ExecStart=@BIN@
+Restart=on-failure
+RestartSec=2
+User=root
+Group=root
+NoNewPrivileges=no
+
+[Install]
+WantedBy=multi-user.target

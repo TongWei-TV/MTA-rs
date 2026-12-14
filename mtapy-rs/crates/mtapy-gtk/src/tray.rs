@@ -9,6 +9,7 @@ pub enum UiCommand {
     OpenFolder,
     Settings,
     UnblockBluetooth,
+    ResetBluetooth,
     Quit,
 }
 
@@ -148,6 +149,15 @@ impl ksni::Tray for MtaTray {
             ..Default::default()
         };
 
+        let reset = StandardItem {
+            label: "重置蓝牙（管理员授权）".into(),
+            icon_name: "bluetooth-disabled-symbolic".into(),
+            activate: Box::new(|t: &mut Self| {
+                let _ = t.ui.try_send(UiCommand::ResetBluetooth);
+            }),
+            ..Default::default()
+        };
+
         let quit = StandardItem {
             label: "退出".into(),
             icon_name: "application-exit-symbolic".into(),
@@ -166,6 +176,7 @@ impl ksni::Tray for MtaTray {
         if self.st.attention {
             items.push(MenuItem::from(unblock));
         }
+        items.push(MenuItem::from(reset));
         items.push(MenuItem::Separator);
         items.push(MenuItem::from(quit));
         items

@@ -1,5 +1,6 @@
 //! 用户配置：`~/.config/mta-linux/config.json`（旧目录 `mta-receive` 自动迁移）。
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,52 @@ pub struct Config {
     /// 发送时本机主广播 ServiceData 的品牌 ID（低字节）。
     /// 默认 0 = 未知品牌，不冒用任何真机厂商；可在设置里改成映射表内的品牌。
     pub adv_brand: u8,
+    /// 后台日志级别。默认 info；可切到 debug 抓细节或 warn 降噪。
+    #[serde(default)]
+    pub log_level: LogLevel,
+}
+
+/// 后台日志级别，持久化到配置并在设置窗口里切换。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    /// 返回 tracing `EnvFilter` directive。
+    pub fn as_filter(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Error => "错误 (error)",
+            Self::Warn => "警告 (warn)",
+            Self::Info => "信息 (info)",
+            Self::Debug => "调试 (debug)",
+            Self::Trace => "追踪 (trace)",
+        }
+    }
+
+    pub const ALL: [Self; 5] = [Self::Error, Self::Warn, Self::Info, Self::Debug, Self::Trace];
+}
+
+impl fmt::Display for LogLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_filter())
+    }
 }
 
 impl Default for Config {
@@ -35,6 +82,7 @@ impl Default for Config {
             device_name: String::new(),
             ap_p2p_emulation: false,
             adv_brand: 0,
+            log_level: LogLevel::Info,
         }
     }
 }

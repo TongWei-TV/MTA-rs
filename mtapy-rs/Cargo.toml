@@ -7,6 +7,7 @@ members = [
     "crates/mtapy-sender",
     "crates/mtapy-gtk",
     "crates/mtapy-p2p-helper",
+    "crates/mtapy-bt-helper",
 ]
 
 [workspace.package]

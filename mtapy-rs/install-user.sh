@@ -73,3 +73,8 @@ echo "发送：文件管理器右键「使用 MTA 发送」→ 设备列表（P2
 echo "托盘依赖 GNOME 扩展：AppIndicator and KStatusNotifierItem Support"
 echo "提示：真 P2P GO 需要 CAP_NET_ADMIN；若未授予，请开启设置里的「用普通 AP 冒充 Wi-Fi Direct GO」"
 echo "权限只在安装时申请一次；升级/重装需要重新设置。"
+
+# 蓝牙复位 helper：必须装到系统目录（systemd system unit / 系统 D-Bus / polkit），
+# 单用户安装做不到。这里复用同一个 sudo 密码缓存，自动拉起 root 安装脚本。
+echo ">> 安装蓝牙复位 helper（root，需 sudo）"
+sh crates/mtapy-bt-helper/install-helper.sh

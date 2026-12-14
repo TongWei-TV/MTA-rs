@@ -33,7 +33,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use std::collections::HashMap;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use zbus::Connection;
 
@@ -143,6 +143,51 @@ impl Advertisement {
     fn release(&self) {
         info!("BlueZ 调用 Release()");
     }
+}
+
+/// 启动时主动清理本应用上次遗留的广播客户端。
+///
+/// BlueZ 只容忍有限个 `LEAdvertisement1` 客户端；上次进程被 kill（无 SIGTERM
+/// handler）时 D-Bus 断连，BlueZ 通常会回收，但偶发会卡住 `ActiveInstances`。
+/// 这里只注销**我们自己的对象路径**（`/org/mta/advertisement0`，即上一实例
+/// 注册的同一路径），不会碰系统里其他应用注册的广播。
+///
+/// 注销后等一小段时间让 BlueZ 释放槽位，避免紧接着的注册撞上
+/// `Maximum advertisements reached`。返回是否确实注销了一个旧实例。
+pub async fn cleanup_stale(conn: &Connection) -> bool {
+    let proxy = match zbus::Proxy::new(conn, BLUEZ, ADAPTER, ADV_MANAGER_IFACE).await {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("[ADV] 清理残留广播：连不上 LEAdvertisingManager1: {e}");
+            return false;
+        }
+    };
+    let path = match ObjectPath::try_from(ADV_PATH) {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("[ADV] 清理残留广播：无效对象路径: {e}");
+            return false;
+        }
+    };
+    let r: Result<(), zbus::Error> = proxy.call("UnregisterAdvertisement", &(path,)).await;
+    let removed = match r {
+        Ok(()) => {
+            info!("[ADV] 已注销上次遗留的广播实例（{ADV_PATH}）");
+            // 让 BlueZ 释放槽位（沿用 reregister 的经验值）。
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            true
+        }
+        Err(e) => {
+            // 没有旧实例属正常，debug 级即可；info 级不刷屏。
+            debug!("[ADV] 无旧广播实例可清理（{}）", e);
+            false
+        }
+    };
+    // 顺手摘掉上次进程可能遗留在本连接上的 D-Bus 对象。
+    if let Err(e) = conn.object_server().remove::<Advertisement, _>(ADV_PATH).await {
+        debug!("[ADV] 移除旧 advertisement 对象失败（忽略）: {e}");
+    }
+    removed
 }
 
 /// 已注册的广播句柄，drop 时自动注销。
@@ -286,12 +331,12 @@ pub async fn register_advertisement(
             } else if msg.contains("ShuttingDown") || msg.contains("shutting down") {
                 "（系统正在关机/重启，无需处理）"
             } else if msg.contains("Maximum advertisements") {
-                "（广播槽被占：先在系统设置里关闭蓝牙再打开；\
-                 仍失败再 sudo systemctl restart bluetooth）"
+                "（广播槽被占：已从应用内清理过残留实例；\
+                 请在系统设置里关闭蓝牙再打开）"
             } else if msg.contains("Failed") {
                 "（先在系统设置里关闭蓝牙再打开，程序会自动重试；\
-                 仍失败再 sudo systemctl restart bluetooth，最后检查 \
-                 /etc/bluetooth/main.conf 的 Experimental = true）"
+                 仍失败可点通知里的「重置蓝牙」按钮，\
+                 或手动执行 sudo systemctl restart bluetooth）"
             } else {
                 ""
             };
