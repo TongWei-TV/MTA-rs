@@ -352,9 +352,11 @@ pub async fn register_advertisement(
 pub async fn ensure_connectable(conn: &Connection) -> Result<()> {
     let proxy = zbus::Proxy::new(conn, BLUEZ, ADAPTER, "org.bluez.Adapter1").await?;
 
+    // 不修改系统级 Pairable：它是 org.bluez.Adapter1 的全局属性，所有蓝牙客户端共用。
+    // 强行设为 true 会覆盖用户/系统设的不可配对状态；实测 MTA 文件收发不依赖此值
+    // （Pairable=true/false 下红米与魅族都能完成 GATT 读写与文件传输，见 TODO.md 实验节）。
     for (name, val) in [
         ("Powered", true),
-        ("Pairable", true),
         ("Discoverable", true),
     ] {
         let r: Result<(), zbus::fdo::Error> = proxy
