@@ -17,7 +17,7 @@ use tokio_rustls::TlsConnector;
 use tracing::{info, warn};
 
 use mtapy_core::{
-    ack, cat_share_text_of, files_of, parse_msg, status_msg, status_msg_incomplete,
+    ack, cat_share_text_of, files_of, next_frame_id, parse_msg, status_msg, status_msg_incomplete,
     status_msg_typed, status_of, task_id_of, version_ack, P2pInfo, PROTOCOL_VERSION,
     STATUS_USER_REFUSE,
 };
@@ -224,6 +224,7 @@ async fn http_get(
     host: &str,
     port: u16,
     path: &str,
+    expected_total: u64,
     mut on_progress: impl FnMut(u64, u64),
     should_cancel: impl Fn() -> bool,
 ) -> Result<Vec<u8>> {
@@ -272,8 +273,11 @@ async fn http_get(
         .and_then(|v| v.trim().parse::<usize>().ok());
 
     // 统一分块读取：每块检查取消标志并上报进度（chunked 的原始字节数近似进度）。
-    // 之前 chunked 用 read_to_end 一次性读完，期间没有任何进度事件。
-    let total = content_len.map(|n| n as u64).unwrap_or(0);
+    // 进度分母优先用 HTTP content-length；缺失时用 sendRequest 的 totalSize 兜底。
+    let total = content_len
+        .map(|n| n as u64)
+        .filter(|&n| n > 0)
+        .unwrap_or(expected_total);
     loop {
         if should_cancel() {
             return Err(anyhow!("用户取消接收"));
@@ -282,11 +286,22 @@ async fn http_get(
             .await
             .map_err(|_| anyhow!("下载 body 超时（已收 {} 字节）", body.len()))??;
         if got == 0 {
+            // EOF：对端正常关闭（魅族带 content-length + connection: close）。
             break;
         }
         body.extend_from_slice(&chunk[..got]);
         let shown = body.len().min(if total > 0 { total as usize } else { usize::MAX }) as u64;
         on_progress(shown, total);
+
+        // chunked 流没有 content-length、也不保证 connection: close（红米即如此）：
+        // 不能傻等 EOF（对端 WiFi 掉线后 EOF 永远不来 → 阻塞到超时判失败）。
+        // 每读一块就按真实 chunk 边界试解码；能解到终止块（size==0）即说明数据收齐，
+        // 立即结束读循环。用完整解码而非裸搜 "0\r\n\r\n"，避免图片等二进制数据里
+        // 恰好出现该字节序列导致误判、把文件提前截断。
+        if chunked && decode_chunked(&body).is_ok() {
+            info!("[CAP][HTTP-BODY] chunked 传输结束（解到终止块），停止读取（不再等 TCP close；数据是否收齐由 fileCount + totalSize 判定）");
+            break;
+        }
     }
     if !chunked {
         if let Some(n) = content_len {
@@ -640,7 +655,6 @@ pub async fn run_session(
     }
     let mut ws = ws.ok_or_else(|| anyhow!("WSS 连接失败，放弃"))?;
 
-    let mut counter: u32 = 99;
     let result = loop {
         let raw = match tokio::time::timeout(Duration::from_secs(120), ws.recv_text()).await {
             Ok(Ok(Some(t))) => t,
@@ -739,6 +753,8 @@ pub async fn run_session(
                         text,
                     });
                 } else if !task_id.is_empty() {
+                    // 只用平铺字段：fileName / fileCount / totalSize。
+                    // 不解析 file[]，不按单文件 size 校验；收齐由 fileCount + totalSize 判定。
                     let metas: Vec<FileMeta> = files
                         .iter()
                         .map(|f| FileMeta {
@@ -760,9 +776,8 @@ pub async fn run_session(
                     });
                     if !ctl.decide(&task_id).await {
                         info!("[REQ] 用户拒绝接收");
-                        counter += 1;
                         let st = status_msg_typed(
-                            counter,
+                            next_frame_id(),
                             &task_id,
                             STATUS_USER_REFUSE,
                             Some("user refuse"),
@@ -776,7 +791,14 @@ pub async fn run_session(
                     }
 
                     let path = format!("/download?taskId={task_id}");
-                    let expected_count = metas.len();
+                    // 用对端声明的 fileCount 作为预期文件数，而不是 metas.len()：
+                    // 后者依赖 files_of() 能否解析出条目（红米平铺载荷无 file[] 时为 0），
+                    // 把正确性问题系在解析层上。fileCount 才是权威分母，缺字段时回退到 metas.len()。
+                    let expected_count = p
+                        .get("fileCount")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize)
+                        .unwrap_or(metas.len());
                     let out_dir_owned = out_dir.to_path_buf();
                     let expected_owned = expected.clone();
                     let task_id_owned = task_id.clone();
@@ -799,7 +821,7 @@ pub async fn run_session(
                         let cancel = || ctl_dl.is_cancelled();
                         let mut saved_files: Vec<std::path::PathBuf> = Vec::new();
                         let mut dl_error: Option<String> = None;
-                        match http_get(&host_owned, port, &path, &mut on_progress, cancel).await {
+                        match http_get(&host_owned, port, &path, total_size, &mut on_progress, cancel).await {
                             Ok(data) => {
                                 match save_and_unzip(&data, &task_id_owned, &out_dir_owned, &expected_owned) {
                                     Ok(files) => saved_files = files,
@@ -882,8 +904,7 @@ pub async fn run_session(
                     });
                     if cancelled {
                         // 用户主动取消接收：发 type=3 user interrupt
-                        counter += 1;
-                        let st = status_msg_typed(counter, &task_id, 3, Some("user interrupt"));
+                        let st = status_msg_typed(next_frame_id(), &task_id, 3, Some("user interrupt"));
                         info!("[WSS] >> {st}");
                         ws.send_text(&st).await?;
                         ctl.emit(SessionEvent::CancelledByUser { task_id: task_id.clone() });
@@ -891,16 +912,34 @@ pub async fn run_session(
                         break Ok(());
                     }
                     let received_count = saved_files.len();
-                    counter += 1;
-                    if dl_error.is_none() && received_count == expected_count {
-                        info!("[OK] 已保存 {} 个文件", received_count);
+                    // totalSize 是对端声明的"解压后各文件字节数之和"（日志中红米/魅族单文件、
+                    // 多文件均严格相等），可作字节级收齐校验：只数文件个数发现不了某个文件
+                    // 写短/被截断，加上字节比对才能确认数据真的完整。total_size=0 时无从校验，跳过。
+                    let received_bytes: u64 = saved_files
+                        .iter()
+                        .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                        .sum();
+                    let bytes_ok = total_size == 0 || received_bytes == total_size;
+                    // 收齐判定只用两个字段：fileCount（个数）+ totalSize（解压后字节和）。
+                    // 不解析 file[] 做单文件大小匹配 —— totalSize 已覆盖字节级完整性。
+                    info!(
+                        "[CAP][CHECK] 收齐校验: 文件 {received_count}/{expected_count}（fileCount），字节 {received_bytes}/{total_size}（totalSize）"
+                    );
+                    if dl_error.is_none() && received_count == expected_count && bytes_ok {
+                        info!("[OK] 已保存 {} 个文件（{} 字节）", received_count, received_bytes);
                         ctl.emit(SessionEvent::Saved { task_id: task_id.clone(), files: saved_files });
-                        let st = status_msg(counter, &task_id);
+                        let st = status_msg(next_frame_id(), &task_id);
                         info!("[WSS] >> {st}");
                         ws.send_text(&st).await?;
                     } else {
                         let reason = dl_error.clone().unwrap_or_else(|| {
-                            format!("文件未收齐: {received_count}/{expected_count}")
+                            if !bytes_ok {
+                                format!(
+                                    "数据未收齐: 解压 {received_bytes} 字节 / 应为 {total_size} 字节（{received_count}/{expected_count} 个文件）"
+                                )
+                            } else {
+                                format!("文件未收齐: {received_count}/{expected_count}")
+                            }
                         });
                         warn!("[ERR] {reason}");
                         ctl.emit(SessionEvent::Incomplete {
@@ -908,7 +947,7 @@ pub async fn run_session(
                             received: Some(received_count),
                             expected: expected_count,
                         });
-                        let st = status_msg_incomplete(counter, &task_id);
+                        let st = status_msg_incomplete(next_frame_id(), &task_id);
                         info!("[WSS] >> {st}");
                         ws.send_text(&st).await?;
                     }

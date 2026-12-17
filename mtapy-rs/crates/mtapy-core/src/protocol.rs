@@ -188,17 +188,54 @@ pub fn task_id_of(payload: &Value) -> String {
         .to_string()
 }
 
+/// 帧序号：APK 里 `TransferFrame.s()` 的进程内静态自增 `(e+1) % 10000`，1–9999 循环。
+///
+/// 与 JSON 里的业务任务 ID 无关；仅用于 `action:<id>:<name>` 的请求↔ACK 配对。
+/// 跨会话保持自增（不按会话从 0 重置），与真机一致。发送端与接收端共用这一来源。
+static FRAME_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 取下一个帧序号（进程内共享，1–9999 循环）。
+pub fn next_frame_id() -> u32 {
+    let n = FRAME_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let id = n % 10000;
+    if id == 0 { 1 } else { id }
+}
+
 /// 从 sendRequest payload 里取文件列表（可能为空）。
+///
+/// 只读平铺字段 `fileName`/`fileCount`/`totalSize`/`mimeType`，**不解析 `file[]` 数组**：
+/// 收齐判定只用 `fileCount`(个数) + `totalSize`(字节和)，不做单文件匹配，file[] 用不上。
+/// 魅族带 file[] 也不读它，统一按平铺字段处理。
+///
+/// 平铺载荷没有 per-file size；多文件时 totalSize 是所有文件之和，不能当成单个文件大小，
+/// 此时 size 置 0（未知，不参与任何比对）。
 pub fn files_of(payload: &Value) -> Vec<FileEntry> {
-    payload
-        .get("file")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|f| serde_json::from_value(f.clone()).ok())
-                .collect()
-        })
-        .unwrap_or_default()
+    let name = payload.get("fileName").and_then(|v| v.as_str()).unwrap_or("");
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let file_count = payload
+        .get("fileCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1);
+    let size = if file_count > 1 {
+        0
+    } else {
+        payload
+            .get("totalSize")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+    };
+    let mime_type = payload
+        .get("mimeType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    vec![FileEntry {
+        name: name.to_string(),
+        size,
+        mime_type,
+    }]
 }
 
 /// 文本分享内容（有则不是文件传输）。
@@ -300,6 +337,29 @@ mod tests {
         assert_eq!(files_of(&p).len(), 1);
         let decoded: SendRequest = serde_json::from_value(p).unwrap();
         assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn files_of_uses_flat_fields_only() {
+        // 收齐判定只用 fileCount + totalSize，不解析 file[] 做单文件匹配。
+        // 单文件：size=totalSize；多文件：totalSize 是所有文件之和，不能强加给单个条目 → size=0。
+        let single: serde_json::Value = serde_json::from_str(
+            r#"{"taskId":"22055","fileName":"Screenshot.jpg","mimeType":"image/jpeg","fileCount":1,"totalSize":554821}"#,
+        )
+        .unwrap();
+        let files = files_of(&single);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "Screenshot.jpg");
+        assert_eq!(files[0].size, 554821);
+        assert_eq!(files[0].mime_type, "image/jpeg");
+
+        let multi: serde_json::Value = serde_json::from_str(
+            r#"{"taskId":"51869","fileName":"a.jpg##b.jpeg","mimeType":"image/jpeg","fileCount":2,"totalSize":565686}"#,
+        )
+        .unwrap();
+        let files = files_of(&multi);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].size, 0, "多文件时 per-file size 应为未知(0)");
     }
 
     #[test]

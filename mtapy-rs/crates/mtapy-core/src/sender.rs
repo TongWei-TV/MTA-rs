@@ -3,19 +3,8 @@
 //! 状态推进完全由外部驱动：收到 ACK/action 后调用 [`SenderState::on_msg`]，
 //! 得到下一步动作 [`Step`]；I/O 层只负责执行 Step，不持有协议状态。
 
-use crate::protocol::{ack, parse_msg, status_of, version_action, Msg, SendRequest};
+use crate::protocol::{ack, next_frame_id, parse_msg, status_of, version_action, Msg, SendRequest};
 use crate::{PROTOCOL_VERSION, STATUS_OK};
-
-/// 帧序号：APK 里 `TransferFrame.s()` 的静态自增 `(e+1) % 10000`，1–9999 循环。
-///
-/// 跨会话保持自增，与真机一致；它不是 JSON 里的业务任务 ID。
-static FRAME_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-fn next_frame_id() -> u32 {
-    let n = FRAME_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let id = n % 10000;
-    if id == 0 { 1 } else { id }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -63,7 +52,6 @@ pub struct SenderProtocol {
     pub state: State,
     msg_id: u32,
     request: Option<SendRequest>,
-    status_id: u32,
 }
 
 impl Default for SenderProtocol {
@@ -78,7 +66,6 @@ impl SenderProtocol {
             state: State::Initial,
             msg_id: next_frame_id(),
             request: None,
-            status_id: next_frame_id(),
         }
     }
 
@@ -177,8 +164,7 @@ impl SenderProtocol {
     ///
     /// `type=1/2` 按拆包规则不写 reason 键，传 `None`；`type=3` 传 `Some(reason)`。
     pub fn make_status(&mut self, task_id: &str, type_: u8, reason: Option<&str>) -> String {
-        self.status_id = next_frame_id();
-        crate::protocol::status_msg_typed(self.status_id, task_id, type_, reason)
+        crate::protocol::status_msg_typed(next_frame_id(), task_id, type_, reason)
     }
 
     pub fn task_id(&self) -> Option<&str> {
