@@ -232,6 +232,10 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
     let port = prepared.port();
     let (tx, rx) = async_channel::unbounded::<SenderEvent>();
     let events_fwd = events.clone();
+    // 握手完成标志：收到 RequestSent（sendRequest 已发出）即置位。
+    // 3.5 的断连重写只在此标志为 false（握手前）时生效，避免误伤下载阶段的 station 波动。
+    let handshake_done = Arc::new(AtomicBool::new(false));
+    let handshake_fwd = handshake_done.clone();
     let (fwd_ip, fwd_ssid, fwd_psk) =
         (group_ip.clone(), group_ssid.clone(), group_psk.clone());
     let mut forward = tokio::spawn(async move {
@@ -247,7 +251,10 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
                     psk: fwd_psk.clone(),
                     mode,
                 }),
-                SenderEvent::RequestSent => emit(Event::RequestSent),
+                SenderEvent::RequestSent => {
+                    handshake_fwd.store(true, std::sync::atomic::Ordering::SeqCst);
+                    emit(Event::RequestSent);
+                }
                 SenderEvent::Progress {
                     transferred,
                     total,
@@ -264,7 +271,7 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
         }
     });
     // 服务先跑起来（accept 已在等待），随后才写凭据。
-    let server = tokio::spawn(sender_transport::run_session(prepared, cfg, tx));
+    let mut server = tokio::spawn(sender_transport::run_session(prepared, cfg, tx));
 
     // 3) 写加密后的 P2pInfo（用建组前已建立的 BLE 连接；失效则重连再写）
     let plain = std::env::var("MTA_SEND_PLAIN").as_deref() == Ok("1");
@@ -305,18 +312,37 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
         return Err(e);
     }
 
-    // 3.5) 接收端接入兜底（通用规则）：写凭据后每 2 秒检查 GO 接口关联数，
-    //      无接入就重写一次 P2pInfo；连续 5 次（10 秒）仍无接入 → 判定接收端超时，
-    //      中止本次传输并清理连接。手机可能把新 id 当陌生设备首次不响应，
-    //      重写可促使其重新登记；一旦有设备接入立即进入等待下载阶段。
-    if mode == SendLinkMode::P2pGo {
-        for round in 1..=5u32 {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            if go_station_count().await > 0 {
-                info!("[SEND] 接收端已接入（第 {round} 次检查），开始等待下载");
-                break;
+    // 3.5) 接收端接入兜底：写凭据后每 2 秒检查 GO 接口关联数。
+    //      两种情形都重写一次 P2pInfo（手机可能把新 id 当陌生设备首次不响应）：
+    //      a) 从未接入；b) 接入后在握手/下载前又断开（真机踩过：红米连上 10s 后掉线）。
+    //      重写累计 5 次仍无接入 → 判定接收端超时，中止本次传输。
+    //      一旦 server 会话结束（成功/失败/取消）立即退出轮询，不误伤已完成的传输。
+    let mut rewrites: u32 = 0;
+    let result: Result<()> = if mode == SendLinkMode::P2pGo {
+        loop {
+            tokio::select! {
+                done = &mut server => {
+                    break match done {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(e)) => Err(e),
+                        Err(e) => Err(anyhow!("发送服务异常退出: {e}")),
+                    };
+                }
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
-            info!("[SEND] 第 {round}/5 次检查：GO 接口仍无接入，重写一次 P2pInfo");
+            if go_station_count().await > 0 {
+                info!("[SEND] 接收端已接入，等待握手/下载");
+                continue;
+            }
+            // 握手已完成（sendRequest 已发出）后的 station 波动不再重写凭据，
+            // 交给 server 自己的下载/超时逻辑处理，避免误伤正常传输。
+            if handshake_done.load(std::sync::atomic::Ordering::SeqCst) {
+                info!("[SEND] GO 接口暂无手机接入，但握手已完成，继续等待传输结果");
+                continue;
+            }
+            // 握手前 station 消失（含"从未接入"与"接入后又断开"）：重写一次凭据。
+            rewrites += 1;
+            info!("[SEND] 第 {rewrites}/5 次检查：握手前 GO 接口无接入，重写一次 P2pInfo");
             if let Err(e) = ble_client::write_p2p_info(&ble_dev, &info_json).await {
                 warn!("[SEND] 原 BLE 连接重写失败，重连后再写: {e:#}");
                 match ble_client::read_device_info(&ble_adapter, ble_addr).await {
@@ -328,8 +354,8 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
                     Err(e) => warn!("[SEND] 重连 BLE 失败，跳过本次重写: {e:#}"),
                 }
             }
-            if round == 5 {
-                warn!("[SEND] 10 秒内接收端始终未接入，判定接收端超时，中止传输");
+            if rewrites >= 5 {
+                warn!("[SEND] 接收端多次断开/未接入，重写 5 次仍无效，判定接收端超时");
                 server.abort();
                 let _ = tokio::time::timeout(Duration::from_secs(2), &mut forward).await;
                 forward.abort();
@@ -338,16 +364,16 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
                     reason: "接收端超时：手机未连上本机热点。请确认手机已打开「互传」并处于接收界面".into(),
                 });
                 emit(Event::Finished);
-                return Err(anyhow!("接收端 10 秒内未接入，已中止本次传输"));
+                return Err(anyhow!("接收端多次断开/未接入，重写 5 次后已中止本次传输"));
             }
         }
-    }
-
-    // 4) 等服务结束（手机下载/回 status、用户取消或 180s 超时）
-    let result = match server.await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(e),
-        Err(e) => Err(anyhow!("发送服务异常退出: {e}")),
+    } else {
+        // AP 冒充模式无 P2P station 可查：直接等服务结束。
+        match server.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(anyhow!("发送服务异常退出: {e}")),
+        }
     };
     // run_session 用 try_send 投递最终事件后立刻返回；这里等转发任务
     // 把 Completed/Rejected/Failed 真正送到 UI，不能直接 abort。

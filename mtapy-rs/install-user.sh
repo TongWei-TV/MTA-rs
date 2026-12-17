@@ -74,7 +74,43 @@ echo "托盘依赖 GNOME 扩展：AppIndicator and KStatusNotifierItem Support"
 echo "提示：真 P2P GO 需要 CAP_NET_ADMIN；若未授予，请开启设置里的「用普通 AP 冒充 Wi-Fi Direct GO」"
 echo "权限只在安装时申请一次；升级/重装需要重新设置。"
 
-# 蓝牙复位 helper：必须装到系统目录（systemd system unit / 系统 D-Bus / polkit），
-# 单用户安装做不到。这里复用同一个 sudo 密码缓存，自动拉起 root 安装脚本。
+# 下面两个 helper 必须装到系统目录（systemd system unit / 系统 D-Bus / polkit），
+# 单用户安装做不到。它们共用上面 setcap 的 sudo 密码缓存，各自内部还会 sudo -k 后重取一次。
+
+# 蓝牙复位 helper：拉起 root 安装脚本。
 echo ">> 安装蓝牙复位 helper（root，需 sudo）"
 sh crates/mtapy-bt-helper/install-helper.sh
+
+# P2P GO helper：真 Wi-Fi Direct GO 的 root 侧（独立 wpa_supplicant + p2p_group_add
+# + dnsmasq）。以前只在其 crate 目录单独跑 install-helper.sh，容易漏装导致
+# P2pInfo.mac 一直是旧版（写 group BSSID 而非 p2p_device_address）。这里一并安装。
+echo ">> 构建 + 安装 P2P GO helper（root，需 sudo）"
+cargo build --release -p mtapy-p2p-helper
+P2P_SRC="target/release/mtapy-p2p-helper"
+P2P_BIN="/usr/local/bin/mtapy-p2p-helper"
+P2P_UNIT="/etc/systemd/system/mtapy-p2p-helper.service"
+P2P_DBUS="/usr/share/dbus-1/system-services/io.github.mtalinux.P2PHelper.service"
+P2P_POLICY="/etc/dbus-1/system.d/io.github.mtalinux.P2PHelper.conf"
+sudo -k 2>/dev/null || true
+sudo -p '输入 root 密码: ' true
+sudo install -m755 "$P2P_SRC" "$P2P_BIN"
+sed "s|@BIN@|$P2P_BIN|g" crates/mtapy-p2p-helper/data/mtapy-p2p-helper.service | sudo tee "$P2P_UNIT" >/dev/null
+sed "s|@BIN@|$P2P_BIN|g" crates/mtapy-p2p-helper/data/io.github.mtalinux.P2PHelper.service | sudo tee "$P2P_DBUS" >/dev/null
+sudo tee "$P2P_POLICY" >/dev/null <<'POLICY'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <policy user="root">
+    <allow own="io.github.mtalinux.P2PHelper"/>
+    <allow send_destination="io.github.mtalinux.P2PHelper"/>
+  </policy>
+  <policy context="default">
+    <allow send_destination="io.github.mtalinux.P2PHelper"/>
+  </policy>
+</busconfig>
+POLICY
+sudo systemctl daemon-reload
+sudo systemctl enable mtapy-p2p-helper.service
+sudo systemctl restart mtapy-p2p-helper.service
+echo "P2P helper 已安装并启动：$P2P_BIN"
+echo "状态：systemctl status mtapy-p2p-helper"

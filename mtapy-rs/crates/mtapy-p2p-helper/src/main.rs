@@ -226,6 +226,17 @@ impl P2pHelper {
             .unwrap_or("")
             .trim()
             .to_string();
+        // Android P2P fast-connect（小米/红米接收端）用 WifiP2pManager.connect(deviceAddress)
+        // 找 peer，认的是主接口的 p2p_device_address，不是 group interface 的 BSSID。
+        // 二者相差 +2（如 c0:.. vs c2:..）；原先把 bssid 当 mac 写进 P2pInfo 导致红米
+        // p2p_connect 找不到 peer、82ms 就 group=null。这里回退读取 p2p_device_address，
+        // 读不到时仍回退 bssid（兼容老 supplicant / 非 P2P 路径）。
+        let p2p_dev_addr = status
+            .lines()
+            .find_map(|l| l.strip_prefix("p2p_device_address="))
+            .map(|v| v.trim().to_string())
+            .filter(|v| v.len() == 17 && v.chars().filter(|c| *c == ':').count() == 5)
+            .unwrap_or_else(|| bssid.clone());
         let actual_freq: u32 = status
             .lines()
             .find_map(|l| l.strip_prefix("freq="))
@@ -296,10 +307,13 @@ impl P2pHelper {
         }
 
         info!(
-            "[HELPER] GO 就绪: {group_ifname} ssid={ssid} psk={psk} bssid={bssid} freq={actual_freq}"
+            "[HELPER] GO 就绪: {group_ifname} ssid={ssid} psk={psk} bssid={bssid} p2p_dev_addr={p2p_dev_addr} freq={actual_freq}"
         );
         spawn_station_monitor(group_ifname.clone());
-        Ok((bssid, actual_freq))
+        // 返回 p2p_device_address（主接口 P2P 地址）作为写入 P2pInfo.mac 的值：
+        // Android P2P fast-connect 用 WifiP2pManager.connect(deviceAddress) 按 peer 列表里的
+        // P2P Device Address 找目标，填 group BSSID（+2）会 p2p_connect 找不到 peer、秒断。
+        Ok((p2p_dev_addr, actual_freq))
     }
 
     async fn destroy_group_inner(&self) -> Result<()> {
