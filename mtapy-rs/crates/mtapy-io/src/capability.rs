@@ -28,6 +28,9 @@ pub struct NicInfo {
     /// 接口名，如 `wlp2s0`。
     pub ifname: String,
     /// 物理 MAC（`/sys/class/net/<if>/address`）。
+    ///
+    /// 注意：部分驱动（如 rtw_8822be）每次初始化会随机化 MAC，这种变化
+    /// 不代表能力变化，`compare()` 会忽略本字段。
     pub mac: String,
     /// 驱动名（`/sys/class/net/<if>/device/driver` 的 basename），读不到为空。
     pub driver: String,
@@ -55,7 +58,7 @@ pub enum Detection {
     FirstSeen(CapabilityRecord),
     /// 与记录一致，无需改动。
     Unchanged(CapabilityRecord),
-    /// 网卡或能力发生变化，记录已更新，调用方需要重新配置广播。
+    /// 网卡实际信息或能力发生变化（忽略随机化 MAC），记录已更新，调用方需要重新配置广播。
     Changed {
         old: CapabilityRecord,
         new: CapabilityRecord,
@@ -103,7 +106,7 @@ pub fn refresh() -> Detection {
     let path = record_path();
     let previous = read_record(&path);
 
-    let detection = compare(previous, current);
+    let detection = compare(previous.as_ref(), current);
 
     match &detection {
         Detection::FirstSeen(r) => {
@@ -114,6 +117,8 @@ pub fn refresh() -> Detection {
         }
         Detection::Unchanged(r) => {
             info!("[CAP] 网卡与能力未变化（flags=0x{:02x}）", r.flags);
+            // 随机化 MAC 等噪声字段变了就更新记录，但不触发广播重配。
+            update_noise_only(previous.as_ref(), r, &path);
         }
         Detection::Changed { old, new } => {
             warn!(
@@ -162,14 +167,41 @@ fn write_record(path: &std::path::Path, record: &CapabilityRecord) -> std::io::R
 }
 
 /// 纯比较：当前探测结果与历史记录的差异判定（便于单测）。
-fn compare(previous: Option<CapabilityRecord>, current: CapabilityRecord) -> Detection {
+///
+/// 忽略 `NicInfo.mac`：rtw_8822be 等驱动每次初始化会随机化 MAC，
+/// 这种噪声变化不代表网卡/能力变化，不应触发广播重配或每次启动重写记录。
+/// 其余字段（ifname/driver/modalias/supports_5g/flags）参与比对。
+fn compare(previous: Option<&CapabilityRecord>, current: CapabilityRecord) -> Detection {
+    let same_except_mac = |old: &CapabilityRecord, new: &CapabilityRecord| {
+        old.version == new.version
+            && old.flags == new.flags
+            && old.nics.len() == new.nics.len()
+            && old.nics.iter().zip(&new.nics).all(|(a, b)| {
+                a.ifname == b.ifname
+                    && a.driver == b.driver
+                    && a.modalias == b.modalias
+                    && a.supports_5g == b.supports_5g
+            })
+    };
     match previous {
         None => Detection::FirstSeen(current),
-        Some(old) if old == current => Detection::Unchanged(current),
+        Some(old) if same_except_mac(&old, &current) => Detection::Unchanged(current),
         Some(old) => Detection::Changed {
-            old,
+            old: old.clone(),
             new: current,
         },
+    }
+}
+
+/// 仅噪声字段（MAC）变化、但被 `compare` 判为 Unchanged 时，把记录更新到最新值。
+/// 由 `refresh()` 显式调用，保持 `compare()` 纯函数、无副作用。
+fn update_noise_only(previous: Option<&CapabilityRecord>, current: &CapabilityRecord, path: &std::path::Path) {
+    if let Some(old) = previous {
+        if old != current {
+            if let Err(e) = write_record(path, current) {
+                warn!("[CAP] 更新 MAC 等噪声字段失败: {e}");
+            }
+        }
     }
 }
 
@@ -329,15 +361,15 @@ mod tests {
         // 无记录 → 首次
         assert!(matches!(compare(None, old.clone()), Detection::FirstSeen(_)));
         // 相同 → 无变化
-        let d = compare(Some(old.clone()), old.clone());
+        let d = compare(Some(&old), old.clone());
         assert_eq!(d, Detection::Unchanged(old.clone()));
         assert!(!d.needs_adv_refresh());
-        // MAC 变化 → 触发重配
-        let d = compare(Some(old.clone()), sample(0x03, "11:22:33:44:55:66"));
-        assert!(matches!(d, Detection::Changed { .. }));
-        assert!(d.needs_adv_refresh());
+        // 仅 MAC 变化（驱动随机化）→ 不算变化、不触发重配，只更新记录
+        let d = compare(Some(&old), sample(0x03, "11:22:33:44:55:66"));
+        assert_eq!(d, Detection::Unchanged(sample(0x03, "11:22:33:44:55:66")));
+        assert!(!d.needs_adv_refresh());
         // 能力位变化（换不支持 5G 的网卡）→ 触发重配
-        let d = compare(Some(old), sample(0x02, "aa:bb:cc:dd:ee:ff"));
+        let d = compare(Some(&old), sample(0x02, "aa:bb:cc:dd:ee:ff"));
         assert!(matches!(d, Detection::Changed { .. }));
         assert!(d.needs_adv_refresh());
     }
