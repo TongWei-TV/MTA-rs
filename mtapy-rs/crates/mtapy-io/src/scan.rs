@@ -36,8 +36,6 @@ pub struct FoundDevice {
     pub brand: Option<u8>,
     /// 能力 flags（UUID 高字节）：bit0=5G、bit1=加密；None = 未解析到。
     pub flags: Option<u8>,
-    /// 名字帧里的设备 ID 前缀（10 个 hex 字符）；用来合并同一台手机的多个 BLE 随机地址。
-    pub id: Option<String>,
 }
 
 impl FoundDevice {
@@ -48,7 +46,6 @@ impl FoundDevice {
             rssi,
             brand: None,
             flags: None,
-            id: None,
         }
     }
 
@@ -110,6 +107,23 @@ where
     })
 }
 
+/// 每台在场设备打一行统一信息（addr/name/rssi/uuids/是否 MTA）。
+/// 不去重：每次 DeviceAdded 事件（含属性晚到重发）都打一行，扫到就显示。
+fn log_device<'a, I>(addr: &bluer::Address, name: &str, rssi: i16, uuids: I, mta: bool)
+where
+    I: IntoIterator<Item = &'a bluer::Uuid>,
+{
+    let uuid_str: Vec<String> = uuids.into_iter().map(|u| u.to_string()).collect();
+    info!(
+        "[CAP][SCAN-DEV] addr={} name={:?} rssi={} uuids=[{}] mta={}",
+        addr,
+        name,
+        rssi,
+        uuid_str.join(","),
+        mta
+    );
+}
+
 /// 收集一次设备属性，返回是否发现 MTA 设备。
 async fn inspect_device(
     adapter: &Adapter,
@@ -119,19 +133,43 @@ async fn inspect_device(
 ) -> Option<FoundDevice> {
     let dev = adapter.device(addr).ok()?;
 
+    // 跳过 BlueZ 缓存回放设备：discover_devices() 启动时会把"已知设备表"里的
+    // 全部地址包装成 DeviceAdded 发出来，其中可能有早已不在场的设备；这类设备的
+    // RSSI 属性为 None（bluer 文档：`None` if the device is known, but not
+    // currently present），既连不上、也不受 RSSI filter 约束，对发现逻辑无用，
+    // 还会污染 [CAP][SCAN-RAW] 判别信号。属性晚到的情况由 with_changes 在属性
+    // 变化时重发 DeviceAdded 补上，不会漏掉真正在场的设备。
+    let rssi = match dev.rssi().await.ok().flatten() {
+        Some(r) => r,
+        None => return None,
+    };
+
     let uuids = dev.uuids().await.ok().flatten().unwrap_or_default();
-    if !is_mta_uuids(uuids.iter()) {
+    // 空 UUID 设备（广播包不带 Service UUID AD structure，如多数耳机/信标/
+    // 传感器）必然不是 MTA（没有 3331），记进 [CAP][SCAN-RAW] 只会淹没判别
+    // 信号，直接跳过。属性晚到的设备由 with_changes 在 UUID 填上后重发
+    // DeviceAdded 补判，不会漏掉真 MTA。
+    if uuids.is_empty() {
         return None;
     }
-
-    let rssi = dev.rssi().await.ok().flatten().unwrap_or(0);
+    if !is_mta_uuids(uuids.iter()) {
+        // 统一记一台在场设备的信息（非 MTA）。能看到普通设备 = 射频在扫 +
+        // BlueZ 会话在跑 + D-Bus 事件在送达，可否定 discovery 全局卡死。
+        let name = dev.name().await.ok().flatten().unwrap_or_default();
+        log_device(&addr, &name, rssi, uuids.iter(), false);
+        return None;
+    }
 
     // ServiceData 的 key 是 16-bit UUID（如 00000132-...），名称在 value 里。
     // 6B 帧 = 品牌帧（UUID 低字节=brand、高字节=能力位）；27B 帧 = 名字帧。
     let mut name = None;
     let mut brand = None;
     let mut flags = None;
-    let mut dev_id: Option<String> = None;
+    // 名字帧（扫描响应，27B ServiceData）是否到齐。判定阈值对齐 APK
+    // MutualSendingActivity.n0()：长度 > 26 视为名字帧、取 data[10..25] 当设备名。
+    // 6B 品牌帧先到、名字帧晚到是真机常态；名字帧里才有设备名（也是去重主键）。
+    // 没拿到之前先不列入，避免列表先闪现"00000332-..." 占位行再消失。
+    let mut has_name_frame = false;
     if let Some(sd) = dev.service_data().await.ok().flatten() {
         // 按 UUID 尾号排序，保证解析顺序稳定。
         let mut entries: Vec<_> = sd.into_iter().collect();
@@ -170,21 +208,21 @@ async fn inspect_device(
                     tracing::debug!("[SCAN] 品牌帧 {} brand={} flags={:?}", u, b, flags);
                 }
             }
+            // 名字帧判定对齐 APK MutualSendingActivity.n0()：长度 > 26
+            // （即 27B）才视为名字帧，取 data[10..25] 当设备名。各厂商布局
+            // 不同：魅族 10B hex 前缀 + 15B 名称，小米/catshare 8B 零 +
+            // 2B 厂商标识 + 15B 名称，但 APK 都只读 [10..25]，不碰前缀。
+            if data.len() > 26 {
+                has_name_frame = true;
+            }
             if name.is_none() {
                 if let Some(n) = name_from_service_data(data) {
                     name = Some(n);
                 }
             }
-            // 名字帧布局：10B ASCII 设备 ID 前缀 + 15B 名称 + 2B 标志。
-            if dev_id.is_none() && data.len() >= 25 {
-                let prefix: String = data[..10]
-                    .iter()
-                    .map(|b| if (0x20..0x7f).contains(b) { *b as char } else { '\0' })
-                    .collect();
-                if prefix.chars().all(|c| c.is_ascii_hexdigit()) {
-                    dev_id = Some(prefix.to_ascii_lowercase());
-                }
-            }
+            // 前导字节（主广播 6B value / 名字帧 [0:10]）跨厂商布局不统一，
+            // 且 2B 厂商魔数不是设备唯一 ID —— 不用于身份判断，只作抓包取证
+            // （见 docs/通信方法与数据构造规则.md §1.3 注④）。
         }
     }
 
@@ -201,10 +239,18 @@ async fn inspect_device(
     if name == own_name {
         return None;
     }
+    // 等名字帧到齐再列入：6B 品牌帧先到、27B/25B 名字帧晚到是真机常态。
+    // 名字帧里才有设备名，提前列入会出现"00000332-..." 的占位行、随后再消失；
+    // 这里先跳过，BlueZ 在属性变化（名字帧到达）时会重发 DeviceAdded 事件，
+    // 下一轮 inspect_device 再把它列入。
+    if !has_name_frame {
+        return None;
+    }
+    // MTA 设备也走统一日志，此时 name 已由名字帧解析出。
+    log_device(&addr, &name, rssi, uuids.iter(), true);
     let mut found = FoundDevice::new(addr.to_string(), name, rssi);
     found.brand = brand;
     found.flags = flags;
-    found.id = dev_id;
     Some(found)
 }
 
@@ -287,10 +333,18 @@ async fn scan_devices(
             .context("打开蓝牙失败（GNOME 软阻塞时请先在快捷设置里打开）")?;
     }
 
+    // 不设 BlueZ 层 UUID 过滤：只按 transport/rssi 收全部 BLE 设备，
+    // MTA 设备判定完全交给应用层 is_mta_uuids()。这样既能观测"扫描链路是否
+    // 活着"（有普通设备 = 射频在扫 + BlueZ 会话在跑 + D-Bus 事件在送达 →
+    // 否定 discovery 卡死），又能区分"UUID filter 状态坏掉"这一假说。
+    // 观察到被过滤掉的普通设备用 [CAP][SCAN-RAW] 记录（见 inspect_device）。
     let filter = DiscoveryFilter {
-        uuids: HashSet::from([effective_service_uuid()]),
         transport: DiscoveryTransport::Le,
         rssi: Some(-90),
+        // 关闭 BlueZ 的重复数据过滤：小米 MTA 广播空闲降频到 1000ms，且名字帧
+        // 在 SCAN_RSP 里、3331 偶发出现。开启后每包广告/ScanRsp 都发属性更新，
+        // 提高在短扫描窗口内捕获 3331 主服务与名字帧的概率；代价是事件量增大。
+        duplicate_data: true,
         ..Default::default()
     };
     adapter
@@ -298,7 +352,10 @@ async fn scan_devices(
         .await
         .context("设置 BLE 发现过滤失败")?;
 
-    info!("[SCAN] 发现 MTA 设备（主服务 {}）…", effective_service_uuid());
+    info!(
+        "[SCAN] 开始 BLE 发现（不过滤 UUID，应用层判定主服务 {}）…",
+        effective_service_uuid()
+    );
     let events = adapter
         .discover_devices_with_changes()
         .await
@@ -319,10 +376,11 @@ async fn scan_devices(
             Some(evt) = events.next() => {
                 if let AdapterEvent::DeviceAdded(addr) = evt {
                     if let Some(d) = inspect_device(&adapter, addr, &own_name, &mut logged_sd).await {
-                        // 同一台手机 BLE 随机地址会变，BlueZ 会保留新旧两个 Device。
-                        // 名字帧里的设备 ID 相同 → 用 ID 作主键，只留最新地址，
-                        // 否则列表出现两台同名设备、点旧地址必然连不上（真机踩过）。
-                        let key = d.id.clone().unwrap_or_else(|| d.address.clone());
+                        // 去重主键 = 名字帧解出的设备名（对齐魅族互传 APK 的
+                        // p3/c.equals：只比名字，地址/品牌/图标都不参与）。同一台
+                        // 手机 BLE 随机地址轮换后，同名 → 归并成一条、新对象覆盖旧的。
+                        // 前导字节（主广播 6B / 名字帧 [0:10]）不参与身份判断。
+                        let key = d.name.clone();
                         let changed = devices.get(&key) != Some(&d);
                         devices.insert(key, d);
                         if changed {
@@ -340,6 +398,20 @@ async fn scan_devices(
     }
 
     drop(events);
+    // 扫描结束汇总一次最终 MTA 列表（按设备名去重，和 UI 列表一致）。
+    {
+        let mut list: Vec<&FoundDevice> = devices.values().collect();
+        list.sort_by(|a, b| b.rssi.cmp(&a.rssi).then_with(|| a.name.cmp(&b.name)));
+        let summary: Vec<String> = list
+            .iter()
+            .map(|d| format!("{}[{}]({}dBm)", d.name, d.address, d.rssi))
+            .collect();
+        info!(
+            "[CAP][SCAN-SUMMARY] 本轮发现 {} 台 MTA 设备: [{}]",
+            list.len(),
+            summary.join(", ")
+        );
+    }
     emit(&mut last_emit, &devices, &tx);
     Ok(())
 }
