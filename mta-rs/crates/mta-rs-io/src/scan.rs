@@ -86,10 +86,9 @@ fn decode_name(field: &[u8]) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    // 名称必须是可打印字符，避免把魔数/二进制误当名称。
-    if s.chars()
-        .any(|c| c.is_control() || (!c.is_alphanumeric() && !" -_()[]·.私".contains(c)))
-    {
+    // 名称必须是可打印文本：只拒绝控制字符（含 emoji/中文/标点等所有可打印 Unicode）。
+    // 旧版白名单只含一个中文"私"，导致"童炜的Redmi"这类正常中文名被误判为不可打印。
+    if s.chars().any(|c| c.is_control()) {
         return None;
     }
     Some(s)
@@ -267,7 +266,9 @@ pub enum ScanMessage {
 /// GTK 的 `glib::spawn_future_local` 没有 tokio reactor，直接 await `scan_devices`
 /// 会静默失败（设备列表一直为空）。接收方服务也是同样的线程 + runtime 模式。
 pub fn spawn_scan(duration: Duration) -> async_channel::Receiver<ScanMessage> {
-    spawn_scan_named(duration, mta_rs_core::system_device_name())
+    // 过滤本机广播要用 device_name()（广播实际用的名字，如 MTA-Debian），
+    // 而不是 system_device_name()（主机名）——两者不同会导致自己的广播混入列表。
+    spawn_scan_named(duration, mta_rs_core::device_name().to_string())
 }
 
 /// 同 [`spawn_scan`]，但用指定的本机名称过滤自己的广播。
