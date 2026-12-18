@@ -307,16 +307,22 @@ fn pick_from_continuous(
     });
 
     let deadline = std::time::Instant::now() + timeout;
-    print!("\x1b[36m正在扫描设备（列表每 2 秒刷新，发现顺序固定）；输入编号选择，直接回车=1，60s 超时取消: \x1b[0m");
+    print!("\x1b[36m正在扫描设备（列表每 2 秒刷新，发现顺序固定）；输入编号选择，r=清空重扫，直接回车=1，60s 超时取消: \x1b[0m");
     let _ = io::stdout().flush();
 
     loop {
         // 先看用户是否已输入
         if let Some(line) = recv_timeout(&input_rx, Duration::from_millis(200)) {
+            if line.eq_ignore_ascii_case("r") || line.eq_ignore_ascii_case("reset") {
+                scan.reset();
+                devices.clear();
+                println!("\x1b[33m已清空设备列表，重新扫描中…\x1b[0m");
+                continue;
+            }
             let n = if line.is_empty() {
                 1
             } else {
-                line.parse::<usize>().map_err(|_| anyhow!("无效编号: {line}"))?
+                line.parse::<usize>().map_err(|_| anyhow!("无效编号: {line}（r=清空重扫）"))?
             };
             if n == 0 || n > devices.len() {
                 return Err(anyhow!("编号超出范围: {n}（当前 {} 台）", devices.len()));
@@ -325,8 +331,8 @@ fn pick_from_continuous(
         }
         // 每 2 秒刷新一次列表（取最新一批）
         if let Some(list) = scan.try_next_list(Duration::from_secs(2)) {
-            if !list.is_empty() {
-                devices = list;
+            devices = list; // 空列表 = 扫描线程清空信号，同步清空本地显示
+            {
                 let mut lines = vec![format!("扫描到 {} 台设备（按发现顺序）：", devices.len())];
                 for (i, d) in devices.iter().enumerate() {
                     lines.push(format!("  [{}] {}  {}  RSSI={}", i + 1, d.name, d.address, d.rssi));

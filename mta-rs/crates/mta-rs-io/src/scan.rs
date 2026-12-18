@@ -272,6 +272,7 @@ async fn inspect_device(
 pub struct ScanController {
     rx: async_channel::Receiver<Vec<FoundDevice>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reset: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ScanController {
@@ -295,6 +296,12 @@ impl ScanController {
     pub fn stop(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
     }
+
+    /// 请求清空所有已发现设备，重新按发现顺序计数（不重启 BlueZ discovery）。
+    /// 扫描线程下一轮清空内部列表并推送空列表，CLI 收到后刷新为空。
+    pub fn reset(&self) {
+        self.reset.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Drop for ScanController {
@@ -312,6 +319,8 @@ pub fn spawn_scan_continuous(own_name: String) -> ScanController {
     let (err_tx, err_rx) = async_channel::bounded::<String>(1);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
+    let reset = Arc::new(AtomicBool::new(false));
+    let reset_thread = reset.clone();
 
     std::thread::Builder::new()
         .name("mta-rs-scan-continuous".into())
@@ -323,7 +332,7 @@ pub fn spawn_scan_continuous(own_name: String) -> ScanController {
                     return;
                 }
             };
-            if let Err(e) = rt.block_on(scan_devices_continuous(tx.clone(), own_name, stop_thread)) {
+            if let Err(e) = rt.block_on(scan_devices_continuous(tx.clone(), own_name, stop_thread, reset_thread)) {
                 let _ = err_tx.try_send(format!("{e:#}"));
             }
         })
@@ -333,7 +342,7 @@ pub fn spawn_scan_continuous(own_name: String) -> ScanController {
     if let Ok(msg) = err_rx.try_recv() {
         warn!("[SCAN] 常驻扫描启动失败: {msg}");
     }
-    ScanController { rx, stop }
+    ScanController { rx, stop, reset }
 }
 
 /// 扫描过程的消息：设备列表更新或致命错误。
@@ -506,6 +515,7 @@ async fn scan_devices_continuous(
     tx: async_channel::Sender<Vec<FoundDevice>>,
     own_name: String,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reset: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
     use std::sync::atomic::Ordering;
 
@@ -548,6 +558,12 @@ async fn scan_devices_continuous(
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
+        }
+        if reset.swap(false, Ordering::SeqCst) {
+            devices.clear();
+            logged_sd.clear();
+            let _ = tx.try_send(Vec::new()); // 通知接收端清空列表
+            info!("[SCAN] 已清空设备列表，按新的发现顺序重新计数");
         }
         tokio::select! {
             Some(evt) = events.next() => {
