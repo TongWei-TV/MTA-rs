@@ -1472,6 +1472,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "ctrlc",
+ "libc",
  "mta-rs-core",
  "mta-rs-io",
  "mta-rs-receiver",

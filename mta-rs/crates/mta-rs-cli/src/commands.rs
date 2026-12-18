@@ -40,6 +40,36 @@ fn prompt_box(lines: &[String]) {
     println!("{CYAN}└─{}─┘{RESET}", "─".repeat(width));
 }
 
+/// 从 stdin 读一个按键（raw mode，无需回车）。
+/// 用 libc termios 关闭 ICANON/ECHO，读一字节后恢复终端状态。
+/// 返回读到的字符（小写化）；非 tty 或错误返回 None。
+fn read_single_key() -> Option<char> {
+    use std::io::Read;
+    // SAFETY: tcgetattr/tcsetattr 只操作标准输入 fd 的 termios。
+    unsafe {
+        let mut termios: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(libc::STDIN_FILENO, &mut termios) != 0 {
+            return None;
+        }
+        let original = termios;
+        // 关闭 canonical 模式与回显，读 1 字节即返回。
+        termios.c_lflag &= !(libc::ICANON | libc::ECHO);
+        termios.c_cc[libc::VMIN] = 1;
+        termios.c_cc[libc::VTIME] = 0;
+        if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &termios) != 0 {
+            return None;
+        }
+        let mut buf = [0u8; 1];
+        let n = io::stdin().read(&mut buf).unwrap_or(0);
+        // 恢复终端（无论读到什么）。
+        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &original);
+        if n == 0 {
+            return None;
+        }
+        Some((buf[0] as char).to_ascii_lowercase())
+    }
+}
+
 fn stdin_is_tty() -> bool {
     // std 没有 is_terminal 稳定 API（1.70 前），用 libc 不可用；简单判断：
     // 非交互环境通常 stdout 也被重定向，这里保守认为可交互（由超时兜底）。
@@ -298,36 +328,45 @@ fn pick_from_continuous(
     if !stdin_is_tty() {
         return Err(anyhow!("非交互环境请用 --device 显式指定设备"));
     }
-    let (input_tx, input_rx) = unbounded::<String>();
+    let (input_tx, input_rx) = unbounded::<char>();
     std::thread::spawn(move || {
-        let mut line = String::new();
-        if io::stdin().lock().read_line(&mut line).is_ok() {
-            let _ = input_tx.send_blocking(line.trim().to_string());
+        // 单键模式：每读一个键就发一次，主循环立即响应，不必等回车。
+        while let Some(key) = read_single_key() {
+            if input_tx.send_blocking(key).is_err() {
+                break;
+            }
         }
     });
 
     let deadline = std::time::Instant::now() + timeout;
-    print!("\x1b[36m正在扫描设备（列表每 2 秒刷新，发现顺序固定）；输入编号选择，r=清空重扫，直接回车=1，60s 超时取消: \x1b[0m");
+    print!("\x1b[36m正在扫描（列表每 2 秒刷新，按发现顺序）；按数字键直接选，r=清空重扫，q=取消（无需回车）: \x1b[0m");
     let _ = io::stdout().flush();
 
     loop {
         // 先看用户是否已输入
-        if let Some(line) = recv_timeout(&input_rx, Duration::from_millis(200)) {
-            if line.eq_ignore_ascii_case("r") || line.eq_ignore_ascii_case("reset") {
-                scan.reset();
-                devices.clear();
-                println!("\x1b[33m已清空设备列表，重新扫描中…\x1b[0m");
-                continue;
+        if let Some(key) = recv_timeout(&input_rx, Duration::from_millis(200)) {
+            match key {
+                'r' => {
+                    scan.reset();
+                    devices.clear();
+                    println!("\x1b[33m已清空设备列表，重新扫描中…\x1b[0m");
+                    continue;
+                }
+                'q' | '\u{3}' => return Err(anyhow!("用户取消发送")),
+                '\n' | '\r' | ' ' => {
+                    if devices.is_empty() { continue; }
+                    return Ok(devices[0].clone()); // 回车/空格=选第一个
+                }
+                c if c.is_ascii_digit() => {
+                    let n = c.to_digit(10).unwrap() as usize;
+                    if n == 0 || n > devices.len() {
+                        println!("\x1b[31m编号 {n} 超出范围（当前 {} 台）\x1b[0m", devices.len());
+                        continue;
+                    }
+                    return Ok(devices[n - 1].clone());
+                }
+                _ => {} // 忽略其他键
             }
-            let n = if line.is_empty() {
-                1
-            } else {
-                line.parse::<usize>().map_err(|_| anyhow!("无效编号: {line}（r=清空重扫）"))?
-            };
-            if n == 0 || n > devices.len() {
-                return Err(anyhow!("编号超出范围: {n}（当前 {} 台）", devices.len()));
-            }
-            return Ok(devices[n - 1].clone());
         }
         // 每 2 秒刷新一次列表（取最新一批）
         if let Some(list) = scan.try_next_list(Duration::from_secs(2)) {
