@@ -122,6 +122,11 @@ pub fn receive(opts: &Opts) -> Result<()> {
     }
     config::ensure_download_dir(&cfg);
 
+    // 把配置里的声明品牌传给广播层：主广播 ServiceData UUID 低字节 = adv_brand。
+    // 与 GTK 前端一致（mta-rs-gtk/src/lib.rs），`parse_u8_env` 按十六进制解析，
+    // 所以写入必须用 `{:#04x}`（如 0x1f）。
+    std::env::set_var("MTA_ADV_BRAND", format!("{:#04x}", cfg.adv_brand));
+
     let recv_cfg = RecvConfig {
         download_dir: PathBuf::from(&cfg.download_dir),
         auto_accept: cfg.auto_accept,
