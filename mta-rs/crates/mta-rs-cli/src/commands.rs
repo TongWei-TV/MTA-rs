@@ -209,13 +209,20 @@ pub fn send(files: &[String], opts: &Opts) -> Result<()> {
         paths.push(p);
     }
 
-    // 选设备：显式 --device 子串匹配，否则扫描 + 交互（60s 超时取消）
+    // 启动常驻扫描：选机阶段每 2 秒刷新列表；发送阶段继续扫描但不读列表；
+    // 整个 send 结束（含显式 --device 单次发送）后 stop 扫描。
+    let scan = mta_rs_io::scan::spawn_scan_continuous(mta_rs_io::system_device_name());
+
     let device = if let Some(query) = opt(opts, "device") {
-        pick_device_by_query(query)?
+        // 显式指定：从常驻扫描结果里按子串匹配（最多等 15 秒）
+        pick_from_continuous(&scan, Some(query), Duration::from_secs(15))?
     } else {
-        pick_device_interactive()?
+        // 交互选机：列表每 2 秒刷新，60s 内不输入则取消
+        pick_from_continuous(&scan, None, Duration::from_secs(60))?
     };
     println!("选中设备: {} ({}) RSSI={}", device.name, device.address, device.rssi);
+    // 注意：此处不 stop 扫描——发送期间扫描继续跑（只是不再读列表），
+    // 发送结束后在 send() 返回前统一 stop。
 
     let cfg = config::load();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -262,80 +269,73 @@ pub fn send(files: &[String], opts: &Opts) -> Result<()> {
     Ok(())
 }
 
-fn pick_device_by_query(query: &str) -> Result<mta_rs_io::scan::FoundDevice> {
-    let rx = mta_rs_io::scan::spawn_scan(Duration::from_secs(8));
-    let mut found: Vec<mta_rs_io::scan::FoundDevice> = Vec::new();
-    loop {
-        let msg = match recv_timeout(&rx, Duration::from_secs(10)) {
-            Some(m) => m,
-            None => break,
-        };
-        match msg {
-            mta_rs_io::scan::ScanMessage::Devices(list) => {
-                for d in list {
-                    if d.name.to_ascii_lowercase().contains(&query.to_ascii_lowercase())
-                        || d.address.eq_ignore_ascii_case(query)
-                    {
-                        if !found.iter().any(|f| f.name == d.name) {
-                            found.push(d);
-                        }
-                    }
-                }
-            }
-            mta_rs_io::scan::ScanMessage::Failed(e) => return Err(anyhow!("扫描失败: {e}")),
-        }
-    }
-    match found.len() {
-        0 => Err(anyhow!("未找到匹配设备: {query}")),
-        1 => Ok(found.remove(0)),
-        _ => Err(anyhow!("匹配到 {} 台设备，请给出更精确的 --device", found.len())),
-    }
-}
+/// 从常驻扫描控制器里选设备。
+/// - `query=Some`：按名字/地址子串匹配，取首次发现顺序里第一个匹配项；
+/// - `query=None`：每 2 秒读一次最新列表并按固定顺序刷新显示，stdin 线程收编号，
+///   60s（或 15s 显式模式）内不输入则取消。
+fn pick_from_continuous(
+    scan: &mta_rs_io::scan::ScanController,
+    query: Option<&str>,
+    timeout: Duration,
+) -> Result<mta_rs_io::scan::FoundDevice> {
+    // 先取第一批列表（最多等 timeout）
+    let mut devices = match scan.try_next_list(timeout) {
+        Some(list) if !list.is_empty() => list,
+        _ => return Err(anyhow!("扫描未发现设备，发送取消")),
+    };
 
-fn pick_device_interactive() -> Result<mta_rs_io::scan::FoundDevice> {
-    let rx = mta_rs_io::scan::spawn_scan(Duration::from_secs(8));
-    let mut devices: Vec<mta_rs_io::scan::FoundDevice> = Vec::new();
-    loop {
-        let msg = match recv_timeout(&rx, Duration::from_secs(10)) {
-            Some(m) => m,
-            None => break,
-        };
-        match msg {
-            mta_rs_io::scan::ScanMessage::Devices(list) => {
-                for d in list {
-                    if let Some(existing) = devices.iter_mut().find(|x| x.name == d.name) {
-                        if d.rssi > existing.rssi { *existing = d; }
-                    } else {
-                        devices.push(d);
-                    }
-                }
-            }
-            mta_rs_io::scan::ScanMessage::Failed(e) => return Err(anyhow!("扫描失败: {e}")),
-        }
+    if let Some(q) = query {
+        let q = q.to_ascii_lowercase();
+        let found = devices
+            .iter()
+            .find(|d| d.name.to_ascii_lowercase().contains(&q) || d.address.eq_ignore_ascii_case(&q));
+        return found
+            .cloned()
+            .ok_or_else(|| anyhow!("未找到匹配设备: {q}"));
     }
-    if devices.is_empty() {
-        return Err(anyhow!("未扫描到设备，发送取消"));
-    }
-    devices.sort_by(|a, b| b.rssi.cmp(&a.rssi));
-    let mut lines = vec![format!("扫描到 {} 台设备，请选择接收方：", devices.len())];
-    for (i, d) in devices.iter().enumerate() {
-        lines.push(format!("  [{}] {}  {}  RSSI={}", i + 1, d.name, d.address, d.rssi));
-    }
-    prompt_box(&lines);
+
+    // 交互：stdin 线程 + 每 2 秒刷新列表
     if !stdin_is_tty() {
         return Err(anyhow!("非交互环境请用 --device 显式指定设备"));
     }
-    print!("\x1b[36m请选择设备编号（回车=1，60s 内不输入则取消发送）: \x1b[0m");
+    let (input_tx, input_rx) = unbounded::<String>();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        if io::stdin().lock().read_line(&mut line).is_ok() {
+            let _ = input_tx.send_blocking(line.trim().to_string());
+        }
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    print!("\x1b[36m正在扫描设备（列表每 2 秒刷新，发现顺序固定）；输入编号选择，直接回车=1，60s 超时取消: \x1b[0m");
     let _ = io::stdout().flush();
-    match read_line(Duration::from_secs(60))? {
-        None => Err(anyhow!("选择超时（60s），发送已取消")),
-        Some(line) if line.is_empty() => Ok(devices.remove(0)),
-        Some(line) => {
-            let n: usize = line.parse().map_err(|_| anyhow!("无效编号: {line}"))?;
+
+    loop {
+        // 先看用户是否已输入
+        if let Some(line) = recv_timeout(&input_rx, Duration::from_millis(200)) {
+            let n = if line.is_empty() {
+                1
+            } else {
+                line.parse::<usize>().map_err(|_| anyhow!("无效编号: {line}"))?
+            };
             if n == 0 || n > devices.len() {
-                return Err(anyhow!("编号超出范围: {n}"));
+                return Err(anyhow!("编号超出范围: {n}（当前 {} 台）", devices.len()));
             }
-            Ok(devices.remove(n - 1))
+            return Ok(devices[n - 1].clone());
+        }
+        // 每 2 秒刷新一次列表（取最新一批）
+        if let Some(list) = scan.try_next_list(Duration::from_secs(2)) {
+            if !list.is_empty() {
+                devices = list;
+                let mut lines = vec![format!("扫描到 {} 台设备（按发现顺序）：", devices.len())];
+                for (i, d) in devices.iter().enumerate() {
+                    lines.push(format!("  [{}] {}  {}  RSSI={}", i + 1, d.name, d.address, d.rssi));
+                }
+                prompt_box(&lines);
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(anyhow!("选择超时（{}s），发送已取消", timeout.as_secs()));
         }
     }
 }

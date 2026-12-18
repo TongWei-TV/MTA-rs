@@ -264,6 +264,78 @@ async fn inspect_device(
     Some(found)
 }
 
+/// 常驻扫描控制器：持有设备列表接收端与停止信号。
+///
+/// 与 `spawn_scan`（跑完固定时长自动停）不同，常驻扫描会一直跑，
+/// 直到调用 `stop()`——用于"发送与扫描并行"：选机阶段定期读列表，
+/// 发送阶段停止读取但扫描继续，发送结束后再 stop。
+pub struct ScanController {
+    rx: async_channel::Receiver<Vec<FoundDevice>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ScanController {
+    /// 同步取最新设备列表（阻塞等待下一批更新）。
+    pub fn next_list(&self) -> Option<Vec<FoundDevice>> {
+        self.rx.recv_blocking().ok()
+    }
+
+    /// 在同步上下文里带超时取列表（供 CLI 选机循环每 2 秒刷新用）。
+    pub fn try_next_list(&self, timeout: std::time::Duration) -> Option<Vec<FoundDevice>> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+        rt.block_on(async {
+            match tokio::time::timeout(timeout, self.rx.recv()).await {
+                Ok(Ok(v)) => Some(v),
+                _ => None,
+            }
+        })
+    }
+
+    /// 请求停止扫描（扫描线程在下一轮循环退出，BlueZ discovery 随之停止）。
+    pub fn stop(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for ScanController {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// 启动常驻扫描：返回控制器，扫描在独立线程 + tokio runtime 上持续运行。
+pub fn spawn_scan_continuous(own_name: String) -> ScanController {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let (tx, rx) = async_channel::bounded::<Vec<FoundDevice>>(4);
+    let (err_tx, err_rx) = async_channel::bounded::<String>(1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+
+    std::thread::Builder::new()
+        .name("mta-rs-scan-continuous".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = err_tx.try_send(format!("创建 runtime 失败: {e}"));
+                    return;
+                }
+            };
+            if let Err(e) = rt.block_on(scan_devices_continuous(tx.clone(), own_name, stop_thread)) {
+                let _ = err_tx.try_send(format!("{e:#}"));
+            }
+        })
+        .expect("创建常驻扫描线程失败");
+
+    // 致命错误在 next_list 前先打日志（若调用方还没开始读）。
+    if let Ok(msg) = err_rx.try_recv() {
+        warn!("[SCAN] 常驻扫描启动失败: {msg}");
+    }
+    ScanController { rx, stop }
+}
+
 /// 扫描过程的消息：设备列表更新或致命错误。
 #[derive(Debug, Clone)]
 pub enum ScanMessage {
@@ -426,6 +498,94 @@ async fn scan_devices(
     }
     emit(&mut last_emit, &devices, &tx);
     Ok(())
+}
+
+/// 常驻扫描：与 `scan_devices` 同样的发现/过滤逻辑，但不设 deadline，
+/// 由外部 stop 信号终止。设备列表每 1 秒推送一次（限流在 emit 内）。
+async fn scan_devices_continuous(
+    tx: async_channel::Sender<Vec<FoundDevice>>,
+    own_name: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let session = bluer::Session::new().await.context("连接 BlueZ 失败")?;
+    let adapter = session
+        .default_adapter()
+        .await
+        .context("找不到默认蓝牙适配器")?;
+    if let Ok(false) = adapter.is_powered().await {
+        adapter
+            .set_powered(true)
+            .await
+            .context("打开蓝牙失败")?;
+    }
+    let filter = DiscoveryFilter {
+        transport: DiscoveryTransport::Le,
+        rssi: Some(-90),
+        duplicate_data: true,
+        ..Default::default()
+    };
+    adapter
+        .set_discovery_filter(filter)
+        .await
+        .context("设置 BLE 发现过滤失败")?;
+    info!("[SCAN] 常驻 BLE 发现已启动（own_name={own_name}）…");
+
+    let events = adapter
+        .discover_devices_with_changes()
+        .await
+        .context("启动 BLE 发现失败")?;
+    futures_util::pin_mut!(events);
+
+    // 顺序 = 本次扫描生命周期内的首次发现顺序；同名设备只更新内容、不改变位置。
+    // 这样 UI 每 2 秒刷新时列表不会按 RSSI 跳动，用户能稳定选编号。
+    let mut devices: Vec<FoundDevice> = Vec::new();
+    let mut logged_sd: HashSet<String> = HashSet::new();
+    let mut last_emit = std::time::Instant::now();
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::select! {
+            Some(evt) = events.next() => {
+                if let AdapterEvent::DeviceAdded(addr) = evt {
+                    if let Some(d) = inspect_device(&adapter, addr, &own_name, &mut logged_sd).await {
+                        let mut changed = false;
+                        if let Some(existing) = devices.iter_mut().find(|x| x.name == d.name) {
+                            if *existing != d { *existing = d; changed = true; }
+                        } else {
+                            devices.push(d); changed = true;
+                        }
+                        if changed { emit_continuous(&mut last_emit, &devices, &tx); }
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                emit_continuous(&mut last_emit, &devices, &tx);
+            }
+            _ = tx.closed() => break,
+        }
+    }
+
+    drop(events);
+    info!("[SCAN] 常驻 BLE 发现已停止");
+    Ok(())
+}
+
+/// 常驻扫描的列表推送：保持首次发现顺序，不按 RSSI 重排。
+fn emit_continuous(
+    last: &mut std::time::Instant,
+    devices: &[FoundDevice],
+    tx: &async_channel::Sender<Vec<FoundDevice>>,
+) {
+    if last.elapsed() < Duration::from_millis(500) { return; }
+    *last = std::time::Instant::now();
+    if tx.try_send(devices.to_vec()).is_err() {
+        warn!("[SCAN] 常驻扫描接收端已关闭");
+    }
 }
 
 fn emit(
