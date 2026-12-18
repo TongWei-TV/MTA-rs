@@ -250,6 +250,9 @@ pub fn send(files: &[String], opts: &Opts) -> Result<()> {
         // 交互选机：列表每 2 秒刷新，60s 内不输入则取消
         pick_from_continuous(&scan, None, Duration::from_secs(60))?
     };
+    // 选完设备后静音扫描日志：扫描线程继续跑（供并行/后续使用），但不再刷
+    // SCAN-DEV/SCAN-SD，避免淹没发送阶段的输出。
+    scan.set_quiet(true);
     println!("选中设备: {} ({}) RSSI={}", device.name, device.address, device.rssi);
     // 注意：此处不 stop 扫描——发送期间扫描继续跑（只是不再读列表），
     // 发送结束后在 send() 返回前统一 stop。

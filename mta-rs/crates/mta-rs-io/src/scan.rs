@@ -108,10 +108,14 @@ where
 
 /// 每台在场设备打一行统一信息（addr/name/rssi/uuids/是否 MTA）。
 /// 不去重：每次 DeviceAdded 事件（含属性晚到重发）都打一行，扫到就显示。
-fn log_device<'a, I>(addr: &bluer::Address, name: &str, rssi: i16, uuids: I, mta: bool)
+fn log_device<'a, I>(addr: &bluer::Address, name: &str, rssi: i16, uuids: I, mta: bool, quiet: bool)
 where
     I: IntoIterator<Item = &'a bluer::Uuid>,
 {
+    // 静音（选完设备开始发送后）：扫描继续跑，但不再刷 SCAN-DEV 日志。
+    if quiet {
+        return;
+    }
     let uuid_str: Vec<String> = uuids.into_iter().map(|u| u.to_string()).collect();
     // MTA 设备是发现链路的核心信号，用 info；非 MTA 的普通 BLE 设备只作背景观测，
     // 降到 debug，避免默认 info 级别下刷屏淹没判别信息。
@@ -140,7 +144,9 @@ async fn inspect_device(
     addr: bluer::Address,
     own_name: &str,
     logged_sd: &mut HashSet<String>,
+    quiet: &std::sync::atomic::AtomicBool,
 ) -> Option<FoundDevice> {
+    use std::sync::atomic::Ordering;
     let dev = adapter.device(addr).ok()?;
 
     // 跳过 BlueZ 缓存回放设备：discover_devices() 启动时会把"已知设备表"里的
@@ -166,7 +172,7 @@ async fn inspect_device(
         // 统一记一台在场设备的信息（非 MTA）。能看到普通设备 = 射频在扫 +
         // BlueZ 会话在跑 + D-Bus 事件在送达，可否定 discovery 全局卡死。
         let name = dev.name().await.ok().flatten().unwrap_or_default();
-        log_device(&addr, &name, rssi, uuids.iter(), false);
+        log_device(&addr, &name, rssi, uuids.iter(), false, quiet.load(Ordering::Relaxed));
         return None;
     }
 
@@ -193,7 +199,7 @@ async fn inspect_device(
                 .map(|b| if (0x20..0x7f).contains(b) { *b as char } else { '.' })
                 .collect();
             let log_key = format!("{addr}|{key}|{hex}");
-            if logged_sd.insert(log_key) {
+            if logged_sd.insert(log_key) && !quiet.load(Ordering::Relaxed) {
                 info!(
                     "[CAP][SCAN-SD] {} {} len={} hex={} ascii={ascii:?}",
                     addr,
@@ -257,7 +263,7 @@ async fn inspect_device(
         return None;
     }
     // MTA 设备也走统一日志，此时 name 已由名字帧解析出。
-    log_device(&addr, &name, rssi, uuids.iter(), true);
+    log_device(&addr, &name, rssi, uuids.iter(), true, quiet.load(Ordering::Relaxed));
     let mut found = FoundDevice::new(addr.to_string(), name, rssi);
     found.brand = brand;
     found.flags = flags;
@@ -273,6 +279,7 @@ pub struct ScanController {
     rx: async_channel::Receiver<Vec<FoundDevice>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     reset: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    quiet: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ScanController {
@@ -302,6 +309,12 @@ impl ScanController {
     pub fn reset(&self) {
         self.reset.store(true, std::sync::atomic::Ordering::SeqCst);
     }
+
+    /// 静音/恢复扫描日志：选完设备开始发送后调用，扫描线程继续运行但不再打印
+    /// `[CAP][SCAN-DEV]` / `[CAP][SCAN-SD]`，避免刷屏淹没发送状态输出。
+    pub fn set_quiet(&self, on: bool) {
+        self.quiet.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Drop for ScanController {
@@ -321,6 +334,8 @@ pub fn spawn_scan_continuous(own_name: String) -> ScanController {
     let stop_thread = stop.clone();
     let reset = Arc::new(AtomicBool::new(false));
     let reset_thread = reset.clone();
+    let quiet = Arc::new(AtomicBool::new(false));
+    let quiet_thread = quiet.clone();
 
     std::thread::Builder::new()
         .name("mta-rs-scan-continuous".into())
@@ -332,7 +347,7 @@ pub fn spawn_scan_continuous(own_name: String) -> ScanController {
                     return;
                 }
             };
-            if let Err(e) = rt.block_on(scan_devices_continuous(tx.clone(), own_name, stop_thread, reset_thread)) {
+            if let Err(e) = rt.block_on(scan_devices_continuous(tx.clone(), own_name, stop_thread, reset_thread, quiet_thread)) {
                 let _ = err_tx.try_send(format!("{e:#}"));
             }
         })
@@ -342,7 +357,7 @@ pub fn spawn_scan_continuous(own_name: String) -> ScanController {
     if let Ok(msg) = err_rx.try_recv() {
         warn!("[SCAN] 常驻扫描启动失败: {msg}");
     }
-    ScanController { rx, stop, reset }
+    ScanController { rx, stop, reset, quiet }
 }
 
 /// 扫描过程的消息：设备列表更新或致命错误。
@@ -458,6 +473,7 @@ async fn scan_devices(
     let mut devices: HashMap<String, FoundDevice> = HashMap::new();
     let mut logged_sd: HashSet<String> = HashSet::new();
     let mut last_emit = std::time::Instant::now();
+    let quiet = std::sync::atomic::AtomicBool::new(false);
     let deadline = tokio::time::Instant::now() + duration;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
 
@@ -468,7 +484,7 @@ async fn scan_devices(
             }
             Some(evt) = events.next() => {
                 if let AdapterEvent::DeviceAdded(addr) = evt {
-                    if let Some(d) = inspect_device(&adapter, addr, &own_name, &mut logged_sd).await {
+                    if let Some(d) = inspect_device(&adapter, addr, &own_name, &mut logged_sd, &quiet).await {
                         // 去重主键 = 名字帧解出的设备名（对齐魅族互传 APK 的
                         // p3/c.equals：只比名字，地址/品牌/图标都不参与）。同一台
                         // 手机 BLE 随机地址轮换后，同名 → 归并成一条、新对象覆盖旧的。
@@ -516,6 +532,7 @@ async fn scan_devices_continuous(
     own_name: String,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     reset: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    quiet: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
     use std::sync::atomic::Ordering;
 
@@ -568,7 +585,7 @@ async fn scan_devices_continuous(
         tokio::select! {
             Some(evt) = events.next() => {
                 if let AdapterEvent::DeviceAdded(addr) = evt {
-                    if let Some(d) = inspect_device(&adapter, addr, &own_name, &mut logged_sd).await {
+                    if let Some(d) = inspect_device(&adapter, addr, &own_name, &mut logged_sd, &quiet).await {
                         let mut changed = false;
                         if let Some(existing) = devices.iter_mut().find(|x| x.name == d.name) {
                             if *existing != d { *existing = d; changed = true; }
@@ -599,8 +616,14 @@ fn emit_continuous(
 ) {
     if last.elapsed() < Duration::from_millis(500) { return; }
     *last = std::time::Instant::now();
-    if tx.try_send(devices.to_vec()).is_err() {
-        warn!("[SCAN] 常驻扫描接收端已关闭");
+    match tx.try_send(devices.to_vec()) {
+        Ok(()) => {}
+        // 有界队列满 = 调用方暂时不读（发送阶段）：静默丢弃本次推送，
+        // 不要误报"接收端已关闭"。恢复读取后下一批会带上完整累积列表。
+        Err(async_channel::TrySendError::Full(_)) => {}
+        Err(async_channel::TrySendError::Closed(_)) => {
+            warn!("[SCAN] 常驻扫描接收端已关闭");
+        }
     }
 }
 
