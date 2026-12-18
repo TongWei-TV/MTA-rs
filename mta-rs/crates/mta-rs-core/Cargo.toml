@@ -1,0 +1,13 @@
+[package]
+name = "mta-rs-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MTA 协议核心：常量、消息编解码、数据模型"
+
+[dependencies]
+uuid.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]

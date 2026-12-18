@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>MTA-Linux</vendor>
+  <vendor_url>https://github.com/mta-rs</vendor_url>
+
+  <action id="io.github.mta_rs.bluetooth_reset">
+    <description>重置 MTA 蓝牙广播</description>
+    <message xml:lang="zh_CN">需要管理员授权才能重置蓝牙广播；可能短暂断开其他蓝牙设备。</message>
+    <message>需要管理员授权才能重置蓝牙广播；可能短暂断开其他蓝牙设备。（Reset Bluetooth broadcast; other Bluetooth devices may be briefly disconnected.）</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

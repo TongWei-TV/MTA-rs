@@ -1,5 +1,5 @@
 # ---- 构建产物（最大，必须排除）----
-mta-linux-rs/target/
+mta-rs/target/
 /target/
 *.rs.bk
 
@@ -19,7 +19,7 @@ __pycache__/
 capture.log
 capture_run*.log
 send_capture.log
-mta-linux-new
+mta-rs-new
 *.log
 .run/dbus-monitor.log
 received_files/
