@@ -1,0 +1,33 @@
+[package]
+name = "mta-linux-gtk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MTA 互传 GTK4 界面（接收通知 + 托盘 + 发送面板）"
+
+[lib]
+name = "mta_linux_gtk"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mta-linux"
+path = "src/main.rs"
+
+[dependencies]
+mta-linux-core = { path = "../mta-linux-core" }
+mta-linux-io = { path = "../mta-linux-io" }
+mta-linux-receiver = { path = "../mta-linux-receiver" }
+mta-linux-sender = { path = "../mta-linux-sender" }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_10"] }
+gdk-pixbuf = "0.22"
+adw = { package = "libadwaita", version = "0.9", features = ["v1_7"] }
+gio = "0.22"
+glib = "0.22"
+ksni = "0.3"
+tokio.workspace = true
+async-channel.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true

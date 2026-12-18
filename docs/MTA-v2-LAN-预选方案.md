@@ -190,18 +190,18 @@ TCP 优先端口 38771–38779（UDP `port+1`）；`NoDelay=true`、发送缓冲
 
 | 层 | 新增/改造 | 内容 | 风险点 |
 |---|---|---|---|
-| `mtapy-core` | `constants.rs` 扩展 | v2 UUID：`8881/9999/9898/9897/9896/9895/9984/9998`、扫描 `3333/3334`；端口 `38771..38779`、UDP `port+1` | 避免与 v1 `3331` 混淆 |
-| `mtapy-core` | `protocol.rs` / `sender.rs` / 新 `receiver_v2.rs` | wlanBandwidth ACK 主动发（带 speed）、versionNegotiation threadLimit=1、v2 sendRequest 字段（无 `file[]`，有 `number/wlan`）、status type 1/2/3、计数从 100 起 | v2 状态机与 v1 "收方只应答"语义不同 |
-| `mtapy-io` | **新 `crypto_v2.rs`** | P-256 ECDH → `base64(shared)[..16]` → AES-128-CBC/PKCS7，IV `b"0102030405060708"` | 与 .NET `Convert.ToBase64String` 必须逐字节一致；写向量测试 |
-| `mtapy-io` | **新 `gatt_v2.rs`**（peripheral） | bluer 导出 9999（9898/9897 read、9896 write、9895 notify、9984、9998）与 8881 广播；处理 `"ready"`、`"6"`、`wlan_accept`、`cancel` | BlueZ 两个广播实例并存可能触发 `PROGRESS.md:125-141` 的实例上限问题 |
-| `mtapy-io` | **新 `ble_client_v2.rs`**（central） | 扫描 3333/3334、RPA 稳定 ID（SHA256 名字\|kind）、品牌位解析；连 9999 读 9897、写 9896（含盲写 LAN offer 循环） | ColorOS 掩码 `000000000000`；`PROGRESS.md §18.10` 的 `ServicesResolved` 事件订阅坑可复用 |
-| `mtapy-io` | **新 `lan.rs`** | 枚举非虚拟 UP 网卡，按对端 IP + 掩码选同子网地址，排除 APIPA/WSL/Hyper-V 等，对应 `PickLocalIpv4/IsPrivateIpv4` | 多网卡/VPN 选错 IP 是高频故障；无 LAN 时须明确提示 |
-| `mtapy-io` | `wsframe.rs` 复用 + **新 `wss_v2.rs`** | 客户端：主动 `ack:0:wlanBandwidth`、UDP 突发测速、versionNegotiation、下载、status；服务端：`/websocket` + `/download`、sendRequest、盲 offer 触发 | UDP 包必须打到 `port+1`；手机 1 秒内没收到 wlanBandwidth ACK 会关连接 |
-| `mtapy-io` | 新 `zip_stream.rs` / 复用 `zip_store` | 接收：流式 ZIP_STORED 落地（前缀/CRC/ZIP64/坏中央目录兜底）；发送：现有 `zip_store` 可用，建议改流式 | 大文件 ZIP64；文件名清理沿用 `sanitize/unique_path` |
-| `mtapy-io` | `p2p_go.rs` 保留但降级 | v2 路径不调用 `start_group`；P2P 检测仅用于 v1 发送 | 不要在 v2 LAN 模式弹"网卡不支持 P2P" |
-| `mtapy-sender` | `service.rs` 改造 | 新增 `SendMode::{P2p, LanV2}`；P2P 不可用 → LAN v2 自动降级；装配顺序改为选 LAN IP → BLE → ECDH → WSS server → 9896 init + 盲 offer → 会话 | 流程与现有"先建 P2P 组"完全不同；UI 文案要重写 |
-| `mtapy-receiver` | `service.rs` 改造 | 同时维护 v1 GATT(9955) 与 v2 GATT(9999/8881) 注册/广播生命周期；按 v1/v2 分流到 `wss::handle_p2p_with` 或 `wss_v2::run_session` | 双广播实例/蓝牙重启重注册（`PROGRESS.md:865-934`）需统一管理 |
-| `mtapy-gtk` | `send_panel.rs` / 设置 | P2P 不支持时不再 `show_unsupported()` 直接终止，改为提示"将走 LAN v2，请确认同网"；显示 LAN IP / 协议标签 / 速度 | 用户须理解"同一 Wi‑Fi"新前提 |
+| `mta-linux-core` | `constants.rs` 扩展 | v2 UUID：`8881/9999/9898/9897/9896/9895/9984/9998`、扫描 `3333/3334`；端口 `38771..38779`、UDP `port+1` | 避免与 v1 `3331` 混淆 |
+| `mta-linux-core` | `protocol.rs` / `sender.rs` / 新 `receiver_v2.rs` | wlanBandwidth ACK 主动发（带 speed）、versionNegotiation threadLimit=1、v2 sendRequest 字段（无 `file[]`，有 `number/wlan`）、status type 1/2/3、计数从 100 起 | v2 状态机与 v1 "收方只应答"语义不同 |
+| `mta-linux-io` | **新 `crypto_v2.rs`** | P-256 ECDH → `base64(shared)[..16]` → AES-128-CBC/PKCS7，IV `b"0102030405060708"` | 与 .NET `Convert.ToBase64String` 必须逐字节一致；写向量测试 |
+| `mta-linux-io` | **新 `gatt_v2.rs`**（peripheral） | bluer 导出 9999（9898/9897 read、9896 write、9895 notify、9984、9998）与 8881 广播；处理 `"ready"`、`"6"`、`wlan_accept`、`cancel` | BlueZ 两个广播实例并存可能触发 `PROGRESS.md:125-141` 的实例上限问题 |
+| `mta-linux-io` | **新 `ble_client_v2.rs`**（central） | 扫描 3333/3334、RPA 稳定 ID（SHA256 名字\|kind）、品牌位解析；连 9999 读 9897、写 9896（含盲写 LAN offer 循环） | ColorOS 掩码 `000000000000`；`PROGRESS.md §18.10` 的 `ServicesResolved` 事件订阅坑可复用 |
+| `mta-linux-io` | **新 `lan.rs`** | 枚举非虚拟 UP 网卡，按对端 IP + 掩码选同子网地址，排除 APIPA/WSL/Hyper-V 等，对应 `PickLocalIpv4/IsPrivateIpv4` | 多网卡/VPN 选错 IP 是高频故障；无 LAN 时须明确提示 |
+| `mta-linux-io` | `wsframe.rs` 复用 + **新 `wss_v2.rs`** | 客户端：主动 `ack:0:wlanBandwidth`、UDP 突发测速、versionNegotiation、下载、status；服务端：`/websocket` + `/download`、sendRequest、盲 offer 触发 | UDP 包必须打到 `port+1`；手机 1 秒内没收到 wlanBandwidth ACK 会关连接 |
+| `mta-linux-io` | 新 `zip_stream.rs` / 复用 `zip_store` | 接收：流式 ZIP_STORED 落地（前缀/CRC/ZIP64/坏中央目录兜底）；发送：现有 `zip_store` 可用，建议改流式 | 大文件 ZIP64；文件名清理沿用 `sanitize/unique_path` |
+| `mta-linux-io` | `p2p_go.rs` 保留但降级 | v2 路径不调用 `start_group`；P2P 检测仅用于 v1 发送 | 不要在 v2 LAN 模式弹"网卡不支持 P2P" |
+| `mta-linux-sender` | `service.rs` 改造 | 新增 `SendMode::{P2p, LanV2}`；P2P 不可用 → LAN v2 自动降级；装配顺序改为选 LAN IP → BLE → ECDH → WSS server → 9896 init + 盲 offer → 会话 | 流程与现有"先建 P2P 组"完全不同；UI 文案要重写 |
+| `mta-linux-receiver` | `service.rs` 改造 | 同时维护 v1 GATT(9955) 与 v2 GATT(9999/8881) 注册/广播生命周期；按 v1/v2 分流到 `wss::handle_p2p_with` 或 `wss_v2::run_session` | 双广播实例/蓝牙重启重注册（`PROGRESS.md:865-934`）需统一管理 |
+| `mta-linux-gtk` | `send_panel.rs` / 设置 | P2P 不支持时不再 `show_unsupported()` 直接终止，改为提示"将走 LAN v2，请确认同网"；显示 LAN IP / 协议标签 / 速度 | 用户须理解"同一 Wi‑Fi"新前提 |
 
 ### 3.2 分阶段路线
 
@@ -224,7 +224,7 @@ TCP 优先端口 38771–38779（UDP `port+1`）；`NoDelay=true`、发送缓冲
 1. `ble_client_v2.rs`：3333/3334 扫描 + 稳定 ID + 品牌位；连 9999 读 9897 公钥。
 2. `lan.rs` 选 IP；绑定 38771..38779；`rcgen` 自签 + rustls server 复用 `sender_transport.rs`；WSS server 发 `action:0:wlanBandwidth`、UDP 突发到手机 `port+1`、版本协商、sendRequest、流式 ZIP、status。
 3. 9896 写 init payload，再盲写 `{"wlan":"wlan","ip":…,"port":…}`（1.5s × 30）直到手机连 WSS。
-4. `mtapy-sender::run` 改为 P2P 不可用 → LAN v2 自动降级；保留 P2P 给 v1 设备。
+4. `mta-linux-sender::run` 改为 P2P 不可用 → LAN v2 自动降级；保留 P2P 给 v1 设备。
 5. **必须真机验证**：① 手机互传接收界面接受"普通 LAN IP + 端口"；② 盲写 9896 的频率/次数是否够；③ ZIP 中央目录/编码兼容性（`PROGRESS.md:477-509` 的教训）；④ 并发约 2 MB/s 是否可接受；⑤ 防火墙（TCP + UDP port+1）。
 
 #### 阶段 3：产品化与 UI（2–3 天）

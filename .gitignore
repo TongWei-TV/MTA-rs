@@ -1,5 +1,5 @@
 # ---- 构建产物（最大，必须排除）----
-mtapy-rs/target/
+mta-linux-rs/target/
 /target/
 *.rs.bk
 

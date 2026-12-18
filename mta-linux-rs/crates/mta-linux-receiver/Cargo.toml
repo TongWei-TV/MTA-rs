@@ -1,0 +1,33 @@
+[package]
+name = "mta-linux-receiver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MTA 接收端 CLI：BLE 广播 + GATT + 传输管线"
+
+[lib]
+name = "mta_linux_receiver"
+path = "src/lib.rs"
+
+[[bin]]
+name = "receive"
+path = "src/bin/receive.rs"
+
+[[bin]]
+name = "capture"
+path = "src/bin/capture.rs"
+
+[dependencies]
+mta-linux-io = { path = "../mta-linux-io" }
+mta-linux-core = { path = "../mta-linux-core" }
+bluer.workspace = true
+zbus.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+async-channel.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ctrlc.workspace = true

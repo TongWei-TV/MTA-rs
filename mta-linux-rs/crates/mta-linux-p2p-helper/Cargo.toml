@@ -1,0 +1,18 @@
+[package]
+name = "mta-linux-p2p-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "root 特权 helper：管理独立 wpa_supplicant + Wi-Fi Direct P2P GO（供 GUI 通过 D-Bus 调用）"
+
+[[bin]]
+name = "mta-linux-p2p-helper"
+path = "src/main.rs"
+
+[dependencies]
+zbus.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
