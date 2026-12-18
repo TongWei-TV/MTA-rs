@@ -209,37 +209,19 @@ pub fn send(files: &[String], opts: &Opts) -> Result<()> {
         paths.push(p);
     }
 
-    // 显式 --device：单次发送后退出（脚本友好）。
-    if let Some(query) = opt(opts, "device") {
-        let device = pick_device_by_query(query)?;
-        return send_once(device, &paths, opts);
-    }
+    // 选设备：显式 --device 子串匹配，否则扫描 + 交互（60s 超时取消）
+    let device = if let Some(query) = opt(opts, "device") {
+        pick_device_by_query(query)?
+    } else {
+        pick_device_interactive()?
+    };
+    println!("选中设备: {} ({}) RSSI={}", device.name, device.address, device.rssi);
 
-    // 交互模式：扫描一次 → 选机 → 发送 → 结束后询问下一步，循环直到退出。
-    let mut devices = scan_devices()?;
-    loop {
-        let device = pick_from_list(&devices)?;
-        println!("选中设备: {} ({}) RSSI={}", device.name, device.address, device.rssi);
-        send_once(device, &paths, opts)?;
-
-        // 发送结束后询问：重新扫描 / 重新选设备 / 退出（默认退出）
-        let action = ask_after_send()?;
-        match action {
-            AfterSend::Exit => break,
-            AfterSend::Rescan => devices = scan_devices()?,
-            AfterSend::Repick => {} // 复用已有列表
-        }
-    }
-    Ok(())
-}
-
-/// 发送一次的完整流程（选机已完成）。
-fn send_once(device: mta_rs_io::scan::FoundDevice, paths: &[PathBuf], opts: &Opts) -> Result<()> {
     let cfg = config::load();
     let cancel = Arc::new(AtomicBool::new(false));
     let job = SendJob {
         device,
-        files: paths.to_vec(),
+        files: paths,
         sender_name: if cfg.device_name.is_empty() {
             mta_rs_io::system_device_name()
         } else {
@@ -251,11 +233,13 @@ fn send_once(device: mta_rs_io::scan::FoundDevice, paths: &[PathBuf], opts: &Opt
     let (tx, rx) = unbounded::<SendEvent>();
     let handle = send_service::spawn(job, tx);
 
+    // Ctrl-C 置位同一个 AtomicBool：后端先发 status type=3 再收尾。
     let ctrlc_cancel = cancel.clone();
     let _ = ctrlc::set_handler(move || {
         ctrlc_cancel.store(true, Ordering::SeqCst);
     });
 
+    // 事件循环直到 Finished
     while let Ok(ev) = rx.recv_blocking() {
         match ev {
             SendEvent::Preparing { device, mode } => println!("[准备] {device} 模式={}", mode.label()),
@@ -276,27 +260,6 @@ fn send_once(device: mta_rs_io::scan::FoundDevice, paths: &[PathBuf], opts: &Opt
     }
     let _ = handle.join();
     Ok(())
-}
-
-enum AfterSend { Exit, Rescan, Repick }
-
-fn ask_after_send() -> Result<AfterSend> {
-    prompt_box(&[
-        "发送已结束，请选择下一步：".to_string(),
-        "  [1] 重新扫描设备".to_string(),
-        "  [2] 重新选设备发送（用上次扫描结果）".to_string(),
-        "  [3] 退出发送（默认）".to_string(),
-    ].as_slice());
-    if !stdin_is_tty() {
-        return Ok(AfterSend::Exit);
-    }
-    print!("\x1b[1;36m请选择 [1/2/3，回车=3 退出]: \x1b[0m");
-    let _ = io::stdout().flush();
-    match read_line(Duration::from_secs(30))? {
-        Some(line) if line.trim() == "1" => Ok(AfterSend::Rescan),
-        Some(line) if line.trim() == "2" => Ok(AfterSend::Repick),
-        _ => Ok(AfterSend::Exit),
-    }
 }
 
 fn pick_device_by_query(query: &str) -> Result<mta_rs_io::scan::FoundDevice> {
@@ -329,8 +292,7 @@ fn pick_device_by_query(query: &str) -> Result<mta_rs_io::scan::FoundDevice> {
     }
 }
 
-/// 扫描一轮，返回按名字去重并按 RSSI 降序的设备列表。
-fn scan_devices() -> Result<Vec<mta_rs_io::scan::FoundDevice>> {
+fn pick_device_interactive() -> Result<mta_rs_io::scan::FoundDevice> {
     let rx = mta_rs_io::scan::spawn_scan(Duration::from_secs(8));
     let mut devices: Vec<mta_rs_io::scan::FoundDevice> = Vec::new();
     loop {
@@ -351,15 +313,10 @@ fn scan_devices() -> Result<Vec<mta_rs_io::scan::FoundDevice>> {
             mta_rs_io::scan::ScanMessage::Failed(e) => return Err(anyhow!("扫描失败: {e}")),
         }
     }
-    devices.sort_by(|a, b| b.rssi.cmp(&a.rssi));
-    Ok(devices)
-}
-
-/// 从已有列表里交互选一台（60s 超时取消）。
-fn pick_from_list(devices: &[mta_rs_io::scan::FoundDevice]) -> Result<mta_rs_io::scan::FoundDevice> {
     if devices.is_empty() {
-        return Err(anyhow!("设备列表为空，请重新扫描"));
+        return Err(anyhow!("未扫描到设备，发送取消"));
     }
+    devices.sort_by(|a, b| b.rssi.cmp(&a.rssi));
     let mut lines = vec![format!("扫描到 {} 台设备，请选择接收方：", devices.len())];
     for (i, d) in devices.iter().enumerate() {
         lines.push(format!("  [{}] {}  {}  RSSI={}", i + 1, d.name, d.address, d.rssi));
@@ -372,13 +329,13 @@ fn pick_from_list(devices: &[mta_rs_io::scan::FoundDevice]) -> Result<mta_rs_io:
     let _ = io::stdout().flush();
     match read_line(Duration::from_secs(60))? {
         None => Err(anyhow!("选择超时（60s），发送已取消")),
-        Some(line) if line.is_empty() => Ok(devices[0].clone()),
+        Some(line) if line.is_empty() => Ok(devices.remove(0)),
         Some(line) => {
             let n: usize = line.parse().map_err(|_| anyhow!("无效编号: {line}"))?;
             if n == 0 || n > devices.len() {
                 return Err(anyhow!("编号超出范围: {n}"));
             }
-            Ok(devices[n - 1].clone())
+            Ok(devices.remove(n - 1))
         }
     }
 }
