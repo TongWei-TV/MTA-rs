@@ -40,55 +40,6 @@ fn prompt_box(lines: &[String]) {
     println!("{CYAN}└─{}─┘{RESET}", "─".repeat(width));
 }
 
-/// 原地重绘的提示框：记住上次占用的行数，重绘前用 ANSI 光标上移覆盖旧框，
-/// 不再每 2 秒向下刷屏。操作说明也放进框内，避免独立提示行与框错位。
-struct RedrawBox {
-    last: usize,
-}
-
-impl RedrawBox {
-    fn new() -> Self {
-        Self { last: 0 }
-    }
-
-    fn render(&mut self, lines: &[String]) {
-        const CYAN: &str = "\x1b[36m";
-        const BOLD: &str = "\x1b[1m";
-        const RESET: &str = "\x1b[0m";
-        if self.last > 0 {
-            // 光标回到框首行：上移 last 行并逐行清空。
-            let mut erase = String::from("\r");
-            for _ in 0..self.last {
-                erase.push_str("\x1b[2K\x1b[1A");
-            }
-            print!("{erase}");
-        }
-        let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0).min(100);
-        println!("{CYAN}┌─{}{}─┐{RESET}", "─".repeat(width), "");
-        for line in lines {
-            let pad = width.saturating_sub(line.chars().count());
-            println!("{CYAN}│{RESET} {BOLD}{line}{RESET}{} {CYAN}│{RESET}", " ".repeat(pad));
-        }
-        println!("{CYAN}└─{}─┘{RESET}", "─".repeat(width));
-        let _ = io::stdout().flush();
-        self.last = lines.len() + 2;
-    }
-
-    /// 结束时清掉框，避免后续输出与框重叠。
-    fn finish(&mut self) {
-        if self.last > 0 {
-            let mut erase = String::from("\r");
-            for _ in 0..self.last {
-                erase.push_str("\x1b[2K\x1b[1A");
-            }
-            erase.push_str("\r\x1b[2K\n");
-            print!("{erase}");
-            let _ = io::stdout().flush();
-            self.last = 0;
-        }
-    }
-}
-
 /// 从 stdin 读一个按键（raw mode，无需回车）。
 /// 用 libc termios 关闭 ICANON/ECHO，读一字节后恢复终端状态。
 /// 返回读到的字符（小写化）；非 tty 或错误返回 None。
@@ -388,8 +339,8 @@ fn pick_from_continuous(
     });
 
     let deadline = std::time::Instant::now() + timeout;
-    let mut box_view = RedrawBox::new();
-    let mut hint = String::from("数字键选择（无需回车） · r=清空重扫 · q=取消 · 空格=选第一个");
+    print!("\x1b[36m正在扫描（列表每 2 秒刷新，按发现顺序）；按数字键直接选，r=清空重扫，q=取消（无需回车）: \x1b[0m");
+    let _ = io::stdout().flush();
 
     loop {
         // 先看用户是否已输入
@@ -398,43 +349,37 @@ fn pick_from_continuous(
                 'r' => {
                     scan.reset();
                     devices.clear();
-                    hint = "已清空，重新扫描中…".to_string();
+                    println!("\x1b[33m已清空设备列表，重新扫描中…\x1b[0m");
+                    continue;
                 }
-                'q' | '\u{3}' => {
-                    box_view.finish();
-                    return Err(anyhow!("用户取消发送"));
-                }
+                'q' | '\u{3}' => return Err(anyhow!("用户取消发送")),
                 '\n' | '\r' | ' ' => {
                     if devices.is_empty() { continue; }
-                    box_view.finish();
-                    return Ok(devices[0].clone()); // 空格/回车=选第一个
+                    return Ok(devices[0].clone()); // 回车/空格=选第一个
                 }
                 c if c.is_ascii_digit() => {
                     let n = c.to_digit(10).unwrap() as usize;
                     if n == 0 || n > devices.len() {
-                        hint = format!("✗ 编号 {n} 超出范围（当前 {} 台）", devices.len());
+                        println!("\x1b[31m编号 {n} 超出范围（当前 {} 台）\x1b[0m", devices.len());
                         continue;
                     }
-                    box_view.finish();
                     return Ok(devices[n - 1].clone());
                 }
-                _ => {}
+                _ => {} // 忽略其他键
             }
         }
-        // 每 2 秒刷新一次列表（原地重绘，不刷屏）
+        // 每 2 秒刷新一次列表（取最新一批）
         if let Some(list) = scan.try_next_list(Duration::from_secs(2)) {
             devices = list; // 空列表 = 扫描线程清空信号，同步清空本地显示
+            {
+                let mut lines = vec![format!("扫描到 {} 台设备（按发现顺序）：", devices.len())];
+                for (i, d) in devices.iter().enumerate() {
+                    lines.push(format!("  [{}] {}  {}  RSSI={}", i + 1, d.name, d.address, d.rssi));
+                }
+                prompt_box(&lines);
+            }
         }
-        let mut lines = vec![format!("扫描到 {} 台设备（按发现顺序）：", devices.len())];
-        for (i, d) in devices.iter().enumerate() {
-            lines.push(format!("  [{}] {}  {}  RSSI={}", i + 1, d.name, d.address, d.rssi));
-        }
-        lines.push(String::new());
-        lines.push(hint.clone());
-        box_view.render(&lines);
-
         if std::time::Instant::now() >= deadline {
-            box_view.finish();
             return Err(anyhow!("选择超时（{}s），发送已取消", timeout.as_secs()));
         }
     }
