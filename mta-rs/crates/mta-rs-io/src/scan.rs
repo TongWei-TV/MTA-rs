@@ -266,9 +266,9 @@ pub enum ScanMessage {
 /// GTK 的 `glib::spawn_future_local` 没有 tokio reactor，直接 await `scan_devices`
 /// 会静默失败（设备列表一直为空）。接收方服务也是同样的线程 + runtime 模式。
 pub fn spawn_scan(duration: Duration) -> async_channel::Receiver<ScanMessage> {
-    // 过滤本机广播要用 device_name()（广播实际用的名字，如 MTA-Debian），
-    // 而不是 system_device_name()（主机名）——两者不同会导致自己的广播混入列表。
-    spawn_scan_named(duration, mta_rs_core::device_name().to_string())
+    // 过滤本机广播用 system_device_name()：名字帧 [10:25] 为空时回退系统主机名，
+    // receiver service 与 CLI 都是这么构造广播名的（§1.3 注③）。
+    spawn_scan_named(duration, mta_rs_core::system_device_name())
 }
 
 /// 同 [`spawn_scan`]，但用指定的本机名称过滤自己的广播。
