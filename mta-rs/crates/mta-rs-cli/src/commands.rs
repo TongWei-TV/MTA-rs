@@ -40,33 +40,62 @@ fn prompt_box(lines: &[String]) {
     println!("{CYAN}└─{}─┘{RESET}", "─".repeat(width));
 }
 
-/// 从 stdin 读一个按键（raw mode，无需回车）。
-/// 用 libc termios 关闭 ICANON/ECHO，读一字节后恢复终端状态。
-/// 返回读到的字符（小写化）；非 tty 或错误返回 None。
-fn read_single_key() -> Option<char> {
+/// 交互选机期间把 stdin 设为 raw 模式，作用域结束时恢复原始 termios。
+/// 不再按单键恢复，避免离开选机后终端仍停留在 raw 模式。
+struct RawTerminal {
+    original: libc::termios,
+}
+
+impl RawTerminal {
+    fn enter() -> Option<Self> {
+        // SAFETY: tcgetattr/tcsetattr 只操作标准输入 fd 的 termios。
+        unsafe {
+            let mut termios: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut termios) != 0 {
+                return None;
+            }
+            let original = termios;
+            // 关闭 canonical 模式与回显，读 1 字节即返回。
+            termios.c_lflag &= !(libc::ICANON | libc::ECHO);
+            termios.c_cc[libc::VMIN] = 1;
+            termios.c_cc[libc::VTIME] = 0;
+            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &termios) != 0 {
+                return None;
+            }
+            Some(Self { original })
+        }
+    }
+}
+
+impl Drop for RawTerminal {
+    fn drop(&mut self) {
+        // SAFETY: 恢复进入 raw 模式前保存的 termios。
+        unsafe {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.original);
+        }
+    }
+}
+
+/// 用 poll 带超时等待 stdin 按键（raw mode 下无需回车）。
+/// 返回 `Some(key)`（小写化）或超时/读取失败时的 `None`。
+fn read_key_timeout(timeout: Duration) -> Option<char> {
+    let mut pfd = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    // SAFETY: poll 只读写栈上的 pollfd。
+    let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+    if rc <= 0 || (pfd.revents & (libc::POLLIN | libc::POLLHUP)) == 0 {
+        return None;
+    }
     use std::io::Read;
-    // SAFETY: tcgetattr/tcsetattr 只操作标准输入 fd 的 termios。
-    unsafe {
-        let mut termios: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(libc::STDIN_FILENO, &mut termios) != 0 {
-            return None;
-        }
-        let original = termios;
-        // 关闭 canonical 模式与回显，读 1 字节即返回。
-        termios.c_lflag &= !(libc::ICANON | libc::ECHO);
-        termios.c_cc[libc::VMIN] = 1;
-        termios.c_cc[libc::VTIME] = 0;
-        if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &termios) != 0 {
-            return None;
-        }
-        let mut buf = [0u8; 1];
-        let n = io::stdin().read(&mut buf).unwrap_or(0);
-        // 恢复终端（无论读到什么）。
-        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &original);
-        if n == 0 {
-            return None;
-        }
-        Some((buf[0] as char).to_ascii_lowercase())
+    let mut buf = [0u8; 1];
+    // 已可读且 VMIN=1，读 1 字节不会阻塞。
+    match io::stdin().read(&mut buf) {
+        Ok(1) => Some((buf[0] as char).to_ascii_lowercase()),
+        _ => None,
     }
 }
 
@@ -342,19 +371,13 @@ fn pick_from_continuous(
             .ok_or_else(|| anyhow!("未找到匹配设备: {q}"));
     }
 
-    // 交互：stdin 线程 + 每 2 秒刷新列表
+    // 交互：本线程用 poll 超时读键 + 每 2 秒刷新列表，不启后台 stdin 线程。
     if !stdin_is_tty() {
         return Err(anyhow!("非交互环境请用 --device 显式指定设备"));
     }
-    let (input_tx, input_rx) = unbounded::<char>();
-    std::thread::spawn(move || {
-        // 单键模式：每读一个键就发一次，主循环立即响应，不必等回车。
-        while let Some(key) = read_single_key() {
-            if input_tx.send_blocking(key).is_err() {
-                break;
-            }
-        }
-    });
+    // raw 模式随作用域结束自动恢复，选机返回（含错误/超时）不会残留。
+    let _raw = RawTerminal::enter()
+        .ok_or_else(|| anyhow!("无法将终端切换到 raw 模式"))?;
 
     let deadline = std::time::Instant::now() + timeout;
     print!("\x1b[36m正在扫描（每 2 秒读取结果，有变化才更新列表，按发现顺序）；按数字键直接选，r=清空重扫，q=取消（无需回车）: \x1b[0m");
@@ -372,8 +395,8 @@ fn pick_from_continuous(
     let mut last_poll = std::time::Instant::now();
 
     loop {
-        // 先看用户是否已输入
-        if let Some(key) = recv_timeout(&input_rx, Duration::from_millis(200)) {
+        // 先看用户是否已输入（最多等 200ms，不阻塞列表刷新）
+        if let Some(key) = read_key_timeout(Duration::from_millis(200)) {
             match key {
                 'r' => {
                     scan.reset();

@@ -349,7 +349,8 @@ pub async fn run_session(
     let ws_active = Arc::new(AtomicBool::new(false));
     // 等待首连接的超时：一旦 WS 建立，后续由 handle_ws 自己管理超时和取消。
     let accept_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
-    // 每 5s 记录一次 GO 接口的关联设备数，区分「手机没连热点」还是「连上了没 DHCP/TCP」。
+    // 每 5s 记录一次 GO 接口的关联设备数（仅 WS 握手前），
+    // 区分「手机没连热点」还是「连上了没 DHCP/TCP」。
     let mut next_station_report = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut download_done_at: Option<tokio::time::Instant> = None;
     let final_outcome: Option<SessionOutcome>;
@@ -456,9 +457,15 @@ pub async fn run_session(
                 });
             }
             _ = tokio::time::sleep_until(next_station_report) => {
-                log_station_state().await;
-                next_station_report = tokio::time::Instant::now()
-                    + std::time::Duration::from_secs(5);
+                if ws_active.load(std::sync::atomic::Ordering::SeqCst) {
+                    // WS 握手已开始：不再轮询 GO 接口，停掉定时报告直到会话结束。
+                    next_station_report = tokio::time::Instant::now()
+                        + std::time::Duration::from_secs(3600);
+                } else {
+                    log_station_state().await;
+                    next_station_report = tokio::time::Instant::now()
+                        + std::time::Duration::from_secs(5);
+                }
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
                 // 轮询取消标志（AtomicBool 不能直接 select）。

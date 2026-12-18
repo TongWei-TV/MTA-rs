@@ -24,6 +24,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const OP_TIMEOUT: Duration = Duration::from_secs(8);
 /// 整个 BLE 握手（含重试）的总时限。
 const READ_TOTAL_TIMEOUT: Duration = Duration::from_secs(45);
+/// 连续多少次“本机中止 LE 连接”后，在错误里提示用户重置蓝牙。
+const LOCAL_ABORT_RESET_THRESHOLD: u32 = 3;
+
+fn is_local_abort(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<bluer::Error>()
+        .map(|e| e.message.contains("le-connection-abort-by-local"))
+        .unwrap_or(false)
+}
 
 /// 连接设备并读 DeviceInfo（CHAR_STATUS）。
 ///
@@ -33,17 +41,24 @@ const READ_TOTAL_TIMEOUT: Duration = Duration::from_secs(45);
 pub async fn read_device_info(adapter: &Adapter, addr: bluer::Address) -> Result<(Device, Value)> {
     let deadline = tokio::time::Instant::now() + READ_TOTAL_TIMEOUT;
     let mut last: Option<anyhow::Error> = None;
+    let mut consecutive_local_aborts: u32 = 0;
+    let mut max_local_aborts: u32 = 0;
     for attempt in 1..=8 {
-        match read_device_info_once(adapter, addr).await {
+        match read_device_info_once(adapter, addr, attempt).await {
             Ok(v) => return Ok(v),
             Err(e) => {
+                if is_local_abort(&e) {
+                    consecutive_local_aborts += 1;
+                    max_local_aborts = max_local_aborts.max(consecutive_local_aborts);
+                } else {
+                    consecutive_local_aborts = 0;
+                }
                 last = Some(e);
                 let now = tokio::time::Instant::now();
                 if now >= deadline {
                     break;
                 }
                 if attempt < 8 {
-                    warn!("[BLE-C] 第 {attempt} 次读取失败，清理残留连接后重试…");
                     // le-connection-abort-by-local 常因残留连接：主动断开再重试。
                     if let Ok(dev) = adapter.device(addr) {
                         let _ = timeout(Duration::from_secs(3), dev.disconnect()).await;
@@ -55,23 +70,54 @@ pub async fn read_device_info(adapter: &Adapter, addr: bluer::Address) -> Result
             }
         }
     }
-    Err(last
-        .map(|e| e.context("连接手机蓝牙超时/失败（手机 BLE 地址可能已变化，请返回列表重新选择设备）"))
-        .unwrap_or_else(|| anyhow!("读取 DeviceInfo 失败")))
+    match last {
+        Some(e) if max_local_aborts >= LOCAL_ABORT_RESET_THRESHOLD => {
+            Err(e.context(format!(
+                "连续 {max_local_aborts} 次本机中止 BLE 连接 (le-connection-abort-by-local)，蓝牙可能卡住；请重置蓝牙（或关闭再打开蓝牙）后重试"
+            )))
+        }
+        Some(e) => Err(e.context(
+            "连接手机蓝牙超时/失败（手机 BLE 地址可能已变化，请返回列表重新选择设备）",
+        )),
+        None => Err(anyhow!("读取 DeviceInfo 失败")),
+    }
 }
 
-async fn read_device_info_once(adapter: &Adapter, addr: bluer::Address) -> Result<(Device, Value)> {
-    let dev = adapter.device(addr)?;
+async fn read_device_info_once(
+    adapter: &Adapter,
+    addr: bluer::Address,
+    attempt: u8,
+) -> Result<(Device, Value)> {
+    let dev = adapter.device(addr).map_err(|e| {
+        warn!("[BLE-C] 第 {attempt} 次获取手机 BLE 设备对象失败: {e:#}");
+        e
+    })?;
 
     // 必须先订阅设备事件再连接：bluer 的 services() 内部等 ServicesResolved
     // 信号，若没订阅就会漏掉该信号导致 "GATT services have not been resolved"。
-    let mut events = dev.events().await.context("订阅 BLE 设备事件失败")?;
+    let mut events = dev.events().await.map_err(|e| {
+        warn!("[BLE-C] 第 {attempt} 次订阅手机 BLE 设备事件失败: {e:#}");
+        anyhow!(e).context("订阅 BLE 设备事件失败")
+    })?;
 
-    if !dev.is_connected().await? {
-        timeout(CONNECT_TIMEOUT, dev.connect())
-            .await
-            .map_err(|_| anyhow!("BLE 连接超时（{CONNECT_TIMEOUT:?}，手机可能已断开或地址已变化）"))?
-            .context("BLE 连接失败")?;
+    let connected = dev.is_connected().await.map_err(|e| {
+        warn!("[BLE-C] 第 {attempt} 次查询手机 BLE 连接状态失败: {e:#}");
+        anyhow!(e).context("查询 BLE 连接状态失败")
+    })?;
+    if !connected {
+        match timeout(CONNECT_TIMEOUT, dev.connect()).await {
+            Err(_) => {
+                let e = anyhow!("BLE 连接超时（{CONNECT_TIMEOUT:?}，手机可能已断开或地址已变化）");
+                warn!("[BLE-C] 第 {attempt} 次连接手机蓝牙超时");
+                return Err(e);
+            }
+            Ok(Err(e)) => {
+                let e = anyhow::Error::new(e).context("BLE 连接失败");
+                warn!("[BLE-C] 第 {attempt} 次连接手机蓝牙失败: {e:#}");
+                return Err(e);
+            }
+            Ok(Ok(())) => {}
+        }
     }
     info!("[BLE-C] 已连接 {}", addr);
 
@@ -82,7 +128,9 @@ async fn read_device_info_once(adapter: &Adapter, addr: bluer::Address) -> Resul
             break;
         }
         if tokio::time::Instant::now() > deadline {
-            return Err(anyhow!("等待 GATT 服务解析超时（请确认手机互传接收界面开着）"));
+            let e = anyhow!("等待 GATT 服务解析超时（请确认手机互传接收界面开着）");
+            warn!("[BLE-C] 第 {attempt} 次等待 GATT 服务解析超时");
+            return Err(e);
         }
         tokio::time::timeout(
             std::time::Duration::from_millis(500),
@@ -97,10 +145,19 @@ async fn read_device_info_once(adapter: &Adapter, addr: bluer::Address) -> Resul
     for _ in 0..8 {
         match find_characteristic(&dev, CHAR_STATUS_UUID).await {
             Ok(Some(ch)) => {
-                let raw = timeout(OP_TIMEOUT, ch.read())
-                    .await
-                    .map_err(|_| anyhow!("读 CHAR_STATUS 超时"))?
-                    .context("读 CHAR_STATUS 失败")?;
+                info!("[BLE-C] 已向手机发起 CHAR_STATUS 请求");
+                let raw = match timeout(OP_TIMEOUT, ch.read()).await {
+                    Err(_) => {
+                        warn!("[BLE-C] 第 {attempt} 次请求 CHAR_STATUS 超时");
+                        return Err(anyhow!("读 CHAR_STATUS 超时"));
+                    }
+                    Ok(Err(e)) => {
+                        let e = anyhow::Error::new(e).context("读 CHAR_STATUS 失败");
+                        warn!("[BLE-C] 第 {attempt} 次请求 CHAR_STATUS 失败: {e:#}");
+                        return Err(e);
+                    }
+                    Ok(Ok(raw)) => raw,
+                };
                 let text = String::from_utf8_lossy(&raw);
                 // ===== [CAP] 采集点：本机作为 central 从手机读到的 CHAR_STATUS =====
                 info!("[CAP][SEND-BLE-READ][CHAR_STATUS] 手机返回 {} 字节 HEX={}", raw.len(), hex(&raw));
@@ -108,8 +165,15 @@ async fn read_device_info_once(adapter: &Adapter, addr: bluer::Address) -> Resul
                 if let Ok(v) = serde_json::from_str::<Value>(&text) {
                     info!("[CAP][SEND-BLE-READ][CHAR_STATUS] 全部字段(含未知):\n{}", json_fields(&v));
                 }
-                let info: Value = serde_json::from_str(&text)
-                    .with_context(|| format!("DeviceInfo JSON 解析失败: {text}"))?;
+                let info: Value = match serde_json::from_str(&text) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let e = anyhow::Error::new(e)
+                            .context(format!("DeviceInfo JSON 解析失败: {text}"));
+                        warn!("[BLE-C] 第 {attempt} 次解析 DeviceInfo JSON 失败: {e:#}");
+                        return Err(e);
+                    }
+                };
                 info!("[BLE-C] CHAR_STATUS <- {text}");
                 return Ok((dev, info));
             }
@@ -118,7 +182,13 @@ async fn read_device_info_once(adapter: &Adapter, addr: bluer::Address) -> Resul
         }
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     }
-    Err(last.unwrap_or_else(|| anyhow!("未找到 CHAR_STATUS ({CHAR_STATUS_UUID})")))
+    if let Some(e) = last {
+        warn!("[BLE-C] 第 {attempt} 次查找 CHAR_STATUS 特征失败: {e:#}");
+        Err(e)
+    } else {
+        warn!("[BLE-C] 第 {attempt} 次未找到 CHAR_STATUS 特征 ({CHAR_STATUS_UUID})");
+        Err(anyhow!("未找到 CHAR_STATUS ({CHAR_STATUS_UUID})"))
+    }
 }
 
 /// 向 CHAR_P2P 写入 P2pInfo JSON（可能带前导字节，接收方会跳过）。
