@@ -51,8 +51,9 @@ echo "提示：真 P2P GO 需要 CAP_NET_ADMIN；权限升级/重装需要重新
 # 下面两个 helper 必须装到系统目录（systemd system unit / 系统 D-Bus / polkit），
 # 单用户安装做不到。两个 helper 都是后端依赖，CLI 与 GTK 前端共用。
 
-# 蓝牙复位 helper：root 安装脚本。
-echo ">> 安装蓝牙复位 helper（root，需 sudo）"
+# 蓝牙复位 helper：先编译，再走 root 安装脚本。
+echo ">> 构建 + 安装蓝牙复位 helper（root，需 sudo）"
+cargo build --release -p mta-rs-bt-helper
 sh crates/mta-rs-bt-helper/install-helper.sh
 
 # P2P GO helper：真 Wi-Fi Direct GO 的 root 侧（独立 wpa_supplicant + p2p_group_add
