@@ -140,7 +140,7 @@ pub fn receive(opts: &Opts) -> Result<()> {
                     continue;
                 }
                 let names = files.iter().map(|f| f.name.clone()).collect::<Vec<_>>().join(", ");
-                print!("\x1b[36m接受 [{names}]? [y/N] ({}s 内不输入=拒绝本次，服务继续待机): \x1b[0m",
+                print!("\x1b[1;36m接受 [{names}]? [y/N] ({}s 内不输入=拒绝本次，服务继续待机): \x1b[0m",
                     recv_service::ASK_TIMEOUT.as_secs());
                 let _ = io::stdout().flush();
                 match read_line(recv_service::ASK_TIMEOUT)? {
@@ -317,14 +317,15 @@ fn pick_device_interactive() -> Result<mta_rs_io::scan::FoundDevice> {
         return Err(anyhow!("未扫描到设备，发送取消"));
     }
     devices.sort_by(|a, b| b.rssi.cmp(&a.rssi));
-    println!("扫描到 {} 台设备：", devices.len());
+    let mut lines = vec![format!("扫描到 {} 台设备，请选择接收方：", devices.len())];
     for (i, d) in devices.iter().enumerate() {
-        println!("  [{}] {}  {}  RSSI={}", i + 1, d.name, d.address, d.rssi);
+        lines.push(format!("  [{}] {}  {}  RSSI={}", i + 1, d.name, d.address, d.rssi));
     }
+    prompt_box(&lines);
     if !stdin_is_tty() {
         return Err(anyhow!("非交互环境请用 --device 显式指定设备"));
     }
-    print!("请选择设备编号（回车=1，60s 内不输入则取消发送）: ");
+    print!("\x1b[36m请选择设备编号（回车=1，60s 内不输入则取消发送）: \x1b[0m");
     let _ = io::stdout().flush();
     match read_line(Duration::from_secs(60))? {
         None => Err(anyhow!("选择超时（60s），发送已取消")),
@@ -455,13 +456,16 @@ fn parse_brand_arg(v: &str) -> Result<u8> {
 fn interactive_brand() -> Result<u8> {
     let choices = mta_rs_core::brand::brand_choices();
     let current = mta_rs_core::config::load().adv_brand;
-    println!("当前：{}（0x{current:02x}）", mta_rs_core::brand::brand_name(current));
-    println!("选择发送时声明的品牌（回车=保留当前）:");
+    let mut lines = vec![
+        format!("选择发送时声明的品牌（当前：{} 0x{current:02x}）",
+            mta_rs_core::brand::brand_name(current)),
+    ];
     for (i, (id, name)) in choices.iter().enumerate() {
         let mark = if *id == current { "  ← 当前" } else { "" };
-        println!("  [{}] {}（{}）{}", i + 1, name, id, mark);
+        lines.push(format!("  [{}] {}（{}）{}", i + 1, name, id, mark));
     }
-    print!("请输入编号 [1-{}，回车=保留，q=取消]: ", choices.len());
+    prompt_box(&lines);
+    print!("\x1b[36m请输入编号 [1-{}，回车=保留，q=取消]: \x1b[0m", choices.len());
     let _ = io::stdout().flush();
     match read_line(Duration::from_secs(60))? {
         None => Err(anyhow!("选择超时（60s），已取消")),
