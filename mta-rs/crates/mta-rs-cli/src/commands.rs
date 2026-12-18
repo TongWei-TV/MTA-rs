@@ -82,7 +82,7 @@ pub fn receive(opts: &Opts) -> Result<()> {
         auto_accept: cfg.auto_accept,
         device_name: if cfg.device_name.is_empty() {
             // §1.3 注③：广播名（名字帧 [10:25]）为空时用系统主机名，
-            // 不能用 device_name()（那是 MTA-<发行版>，只用于 SSID 后缀）。
+            // 不能用 client_name()（那是 MTA-<发行版>，只用于 SSID 后缀）。
             mta_rs_io::system_device_name()
         } else {
             cfg.device_name.clone()

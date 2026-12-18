@@ -26,7 +26,7 @@ fn main() -> Result<()> {
     let config = Config {
         download_dir: PathBuf::from("received_files"),
         auto_accept: true,
-        device_name: mta_rs_io::device_name().to_string(),
+        device_name: mta_rs_io::client_name().to_string(),
         encrypt_receive: false,
     };
     println!("=== mta-rs-receiver 接收端（广播 + GATT）===");

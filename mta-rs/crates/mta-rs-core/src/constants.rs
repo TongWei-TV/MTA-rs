@@ -22,11 +22,12 @@ pub const SD_SCAN_UUID: Uuid = Uuid::from_u128(0x00000100_0000_1000_8000_00805f9
 
 /// 默认的 `MTA-<发行版>` 名称，用于 AP SSID、CLI 和探针。
 ///
-/// GUI 的 BLE 广播名/发送方名称来自设置里的「设备名称」，
-/// 留空时才回退到 [`system_device_name`]，不再固定用这个值。
-/// 从 `/etc/os-release` 的 `ID` 推导，例如 Debian → `MTA-Debian`。
+/// 客户端名（SSID 后缀 / P2P 短名）：从 `/etc/os-release` 的 `ID` 推导，
+/// 例如 Debian → `MTA-Debian`。只用于热点 SSID 后缀等"客户端标识"场景；
+/// BLE 广播名（名字帧 `[10:25]`）来自设置的「设备名称」，留空回退 [`system_device_name`]，
+/// 不用本函数（见通信文档 §1.3 注③）。
 /// 可用 `MTA_DEVICE_NAME` 环境变量覆盖（调试/测试用）。
-pub fn device_name() -> &'static str {
+pub fn client_name() -> &'static str {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     NAME.get_or_init(|| {
         if let Ok(v) = std::env::var("MTA_DEVICE_NAME") {
@@ -292,7 +293,7 @@ mod name_tests {
 
     #[test]
     fn device_name_has_mta_prefix_and_fits_ble() {
-        let name = device_name();
+        let name = client_name();
         assert!(name.starts_with("MTA-"), "name={name}");
         assert!(name.len() <= 15, "BLE 名称上限 15 字节，实际 {name}");
     }

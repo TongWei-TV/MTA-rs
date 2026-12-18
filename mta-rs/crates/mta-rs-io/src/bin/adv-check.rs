@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
-use mta_rs_io::{device_name, ensure_connectable, register_advertisement, AdvProfile};
+use mta_rs_io::{client_name, ensure_connectable, register_advertisement, AdvProfile};
 
 /// bluetoothd 刚崩过时会有几秒不可用，重试几次。
 const RETRIES: usize = 4;
@@ -43,7 +43,7 @@ async fn main() -> Result<()> {
     let mut guard = None;
     let mut last_err = None;
     for attempt in 1..=RETRIES {
-        match register_advertisement(&conn, &addr.to_string(), profile, device_name()).await {
+        match register_advertisement(&conn, &addr.to_string(), profile, client_name()).await {
             Ok(g) => {
                 guard = Some(g);
                 break;
@@ -63,10 +63,10 @@ async fn main() -> Result<()> {
 
     println!();
     println!("================================================================");
-    println!("  广播已启动。扫描响应已带设备名: {}", device_name());
+    println!("  广播已启动。扫描响应已带设备名: {}", client_name());
     println!();
     println!("  手机验证：设置 → 蓝牙 → 互传/分享，刷新设备列表，");
-    println!("           应能看到 `{}`，点击应开始配对/传文件。", device_name());
+    println!("           应能看到 `{}`，点击应开始配对/传文件。", client_name());
     println!();
     println!("  按 Ctrl-C 退出（会显式撤销广播，释放实例）。");
     println!("================================================================");

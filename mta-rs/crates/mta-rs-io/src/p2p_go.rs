@@ -13,7 +13,7 @@
 //! 这样手机收到凭据时热点/组已存在。
 
 use anyhow::{anyhow, Context};
-use mta_rs_core::{device_name, system_device_name};
+use mta_rs_core::{client_name, system_device_name};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -569,7 +569,7 @@ pub async fn prepare_group(ifname: &str) -> GroupInfo {
     // 处理重置请求（只重建 SSID/PSK，设备 ID 不变）
     crate::p2p_group::reset_if_requested();
 
-    let short_name: String = device_name().chars().take(12).collect();
+    let short_name: String = client_name().chars().take(12).collect();
 
     if let Some(stored) = crate::p2p_group::load() {
         // 硬件变化保护：换了网卡（物理 MAC 变了）时旧分组凭据失效，重新生成。

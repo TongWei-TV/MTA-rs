@@ -6,7 +6,7 @@ use tracing_subscriber::EnvFilter;
 use zbus::zvariant::ObjectPath;
 
 use mta_rs_io::advertising::{make_main_service_data, make_scan_service_data};
-use mta_rs_io::{constants::*, device_name};
+use mta_rs_io::{client_name, constants::*};
 
 struct Adv {
     main_data: Vec<u8>,
@@ -22,7 +22,7 @@ impl Adv {
     fn service_uuids(&self) -> Vec<String> { vec![ADV_SERVICE_UUID.to_string()] }
 
     #[zbus(property, name = "LocalName")]
-    fn local_name(&self) -> String { device_name().to_string() }
+    fn local_name(&self) -> String { client_name().to_string() }
 
     #[zbus(property, name = "Discoverable")]
     fn discoverable(&self) -> bool { true }
@@ -53,7 +53,7 @@ async fn main() -> Result<()> {
         ObjectPath::try_from("/org/mta/advertisement0")?,
         Adv {
             main_data: make_main_service_data("C0:B5:D7:59:0F:D0", AdvProfile::Fixed),
-            scan_data: make_scan_service_data(device_name(), "C0:B5:D7:59:0F:D0", AdvProfile::Fixed),
+            scan_data: make_scan_service_data(client_name(), "C0:B5:D7:59:0F:D0", AdvProfile::Fixed),
         },
     ).await?;
     let unique = conn.unique_name().map(|n| n.to_string()).unwrap_or_default();
