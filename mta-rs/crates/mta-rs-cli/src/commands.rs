@@ -342,8 +342,19 @@ fn pick_from_continuous(
     });
 
     let deadline = std::time::Instant::now() + timeout;
-    print!("\x1b[36m正在扫描（列表每 2 秒刷新，按发现顺序）；按数字键直接选，r=清空重扫，q=取消（无需回车）: \x1b[0m");
+    print!("\x1b[36m正在扫描（每 2 秒读取结果，有变化才更新列表，按发现顺序）；按数字键直接选，r=清空重扫，q=取消（无需回车）: \x1b[0m");
     let _ = io::stdout().flush();
+
+    // 首屏先显示一次当前列表；之后每 2 秒读取扫描结果，只有变化才刷新显示。
+    let render = |devices: &[mta_rs_io::scan::FoundDevice]| {
+        let mut lines = vec![format!("扫描到 {} 台设备（按发现顺序）：", devices.len())];
+        for (i, d) in devices.iter().enumerate() {
+            lines.push(format!("  [{}] {}  {}  RSSI={}", i + 1, d.name, d.address, d.rssi));
+        }
+        prompt_box(&lines);
+    };
+    render(&devices);
+    let mut last_poll = std::time::Instant::now();
 
     loop {
         // 先看用户是否已输入
@@ -353,6 +364,7 @@ fn pick_from_continuous(
                     scan.reset();
                     devices.clear();
                     println!("\x1b[33m已清空设备列表，重新扫描中…\x1b[0m");
+                    last_poll = std::time::Instant::now();
                     continue;
                 }
                 'q' | '\u{3}' => return Err(anyhow!("用户取消发送")),
@@ -371,15 +383,14 @@ fn pick_from_continuous(
                 _ => {} // 忽略其他键
             }
         }
-        // 每 2 秒刷新一次列表（取最新一批）
-        if let Some(list) = scan.try_next_list(Duration::from_secs(2)) {
-            devices = list; // 空列表 = 扫描线程清空信号，同步清空本地显示
-            {
-                let mut lines = vec![format!("扫描到 {} 台设备（按发现顺序）：", devices.len())];
-                for (i, d) in devices.iter().enumerate() {
-                    lines.push(format!("  [{}] {}  {}  RSSI={}", i + 1, d.name, d.address, d.rssi));
+        // 每 2 秒读取一次扫描结果；只有列表有变化才更新显示
+        if last_poll.elapsed() >= Duration::from_secs(2) {
+            last_poll = std::time::Instant::now();
+            if let Some(list) = scan.latest_list() {
+                if list != devices {
+                    devices = list; // 空列表 = 扫描线程清空信号，同步清空本地显示
+                    render(&devices);
                 }
-                prompt_box(&lines);
             }
         }
         if std::time::Instant::now() >= deadline {

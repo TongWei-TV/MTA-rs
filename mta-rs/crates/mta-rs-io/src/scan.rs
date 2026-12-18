@@ -299,6 +299,16 @@ impl ScanController {
         })
     }
 
+    /// 取当前最新列表：清空队列里积压的旧推送，返回最后一条；无新推送返回 None。
+    /// 配合"每 2 秒读取、有变化才更新"的 UI 刷新：避免读到队列里的过期副本。
+    pub fn latest_list(&self) -> Option<Vec<FoundDevice>> {
+        let mut latest = None;
+        while let Ok(v) = self.rx.try_recv() {
+            latest = Some(v);
+        }
+        latest
+    }
+
     /// 请求停止扫描（扫描线程在下一轮循环退出，BlueZ discovery 随之停止）。
     pub fn stop(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
