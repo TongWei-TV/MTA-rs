@@ -8,6 +8,7 @@
 //! 5. 手机发 `action:<n>:status`，本机回 ACK 并结束会话。
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
@@ -222,24 +223,28 @@ fn ws_accept(key: &str) -> String {
     base64::Engine::encode(&base64::engine::general_purpose::STANDARD, h.finalize())
 }
 
-async fn serve_download(stream: &mut TlsStream, zip_data: &[u8], events: &async_channel::Sender<SenderEvent>) -> Result<()> {
+async fn serve_download(
+    stream: &mut TlsStream,
+    zip_data: &[u8],
+    events: &async_channel::Sender<SenderEvent>,
+) -> Result<()> {
     let total = zip_data.len();
     // 与真机发送端一致：chunked + application/octet-stream。
     // 手机接收端按这个格式解析下载体，Content-Length + application/zip 会被判失败。
-    let header = "HTTP/1.1 200 OK\r\n\
-                  content-length: 0\r\n\
-                  transfer-encoding: chunked\r\n\
-                  content-type: application/octet-stream\r\n\
-                  connection: close\r\n\r\n";
+    let header =
+        "HTTP/1.1 200 OK\r\n\
+         content-length: 0\r\n\
+         transfer-encoding: chunked\r\n\
+         content-type: application/octet-stream\r\n\
+         connection: close\r\n\r\n";
     // ===== [CAP] 采集点：本机发出的 HTTP 下载响应头 + ZIP 字节 =====
     info!("[CAP][SEND-HTTP-HEAD] 本机发出下载响应头:\n{}", header);
     info!("[CAP][SEND-ZIP] 打包 ZIP 共 {} 字节，前 512 字节 hexdump:\n{}", total, hexdump(&zip_data[..total.min(512)], 32));
     stream.write_all(header.as_bytes()).await?;
     let mut sent = 0usize;
     for chunk in zip_data.chunks(8192) {
-        stream
-            .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
-            .await?;
+        let framing = format!("{:x}\r\n", chunk.len());
+        stream.write_all(framing.as_bytes()).await?;
         stream.write_all(chunk).await?;
         stream.write_all(b"\r\n").await?;
         sent += chunk.len();
@@ -341,7 +346,7 @@ pub async fn run_session(
     let (done_tx, done_rx) = async_channel::bounded::<SessionOutcome>(4);
     // 下载任务完成信号：手机可能收完文件但不回 status，不能死等 180s。
     let (dl_tx, dl_rx) = async_channel::bounded::<()>(1);
-    let ws_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ws_active = Arc::new(AtomicBool::new(false));
     // 等待首连接的超时：一旦 WS 建立，后续由 handle_ws 自己管理超时和取消。
     let accept_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
     // 每 5s 记录一次 GO 接口的关联设备数，区分「手机没连热点」还是「连上了没 DHCP/TCP」。
@@ -410,7 +415,7 @@ pub async fn run_session(
                         }
                     };
                     let request = match read_http_request(&mut stream).await {
-                        Ok(r) => r,
+                        Ok(v) => v,
                         Err(e) => {
                             warn!("[SEND] HTTP 请求头读取失败: {e}");
                             return;
