@@ -140,6 +140,16 @@ pub fn receive(opts: &Opts) -> Result<()> {
         encrypt_receive: cfg.encrypt_receive,
     };
 
+    // 首次启动记录网卡/驱动/能力；后续启动比对，变化时更新能力位。
+    // 必须在 spawn_service（注册广播）之前完成，保证第一次广播注册就用上新能力位。
+    let cap = mta_rs_io::capability::refresh();
+    tracing::info!(
+        "[CAP] 能力探测结果: {} 个无线网卡, flags=0x{:02x}, needs_refresh={}",
+        cap.record().nics.len(),
+        cap.record().flags,
+        cap.needs_adv_refresh()
+    );
+
     let (events_tx, events_rx) = unbounded::<RecvEvent>();
     let (cmd_tx, cmd_rx) = unbounded::<Command>();
     let svc = recv_service::spawn(recv_cfg, events_tx, cmd_rx);
