@@ -25,6 +25,21 @@ fn has_opt(opts: &Opts, key: &str) -> bool {
     opts.contains_key(key)
 }
 
+/// 交互提示用醒目样式：青色边框 + 粗体文件名。
+/// 用 ANSI 转义序列；若输出被重定向（非 tty）仍可用，终端会渲染。
+fn prompt_box(lines: &[String]) {
+    const CYAN: &str = "\x1b[36m";
+    const BOLD: &str = "\x1b[1m";
+    const RESET: &str = "\x1b[0m";
+    let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0).min(100);
+    println!("{CYAN}┌─{}{}─┐{RESET}", "─".repeat(width), "");
+    for line in lines {
+        let pad = width.saturating_sub(line.chars().count());
+        println!("{CYAN}│{RESET} {BOLD}{line}{RESET}{} {CYAN}│{RESET}", " ".repeat(pad));
+    }
+    println!("{CYAN}└─{}─┘{RESET}", "─".repeat(width));
+}
+
 fn stdin_is_tty() -> bool {
     // std 没有 is_terminal 稳定 API（1.70 前），用 libc 不可用；简单判断：
     // 非交互环境通常 stdout 也被重定向，这里保守认为可交互（由超时兜底）。
@@ -109,16 +124,23 @@ pub fn receive(opts: &Opts) -> Result<()> {
                 println!("手机：蓝牙 → 互传 → 点 {device_name} → 发送");
             }
             Ok(RecvEvent::Session(SessionEvent::Request { task_id, files, total_size })) => {
-                println!("\n[REQ] task={task_id} 文件 {} 个，共 {total_size} 字节", files.len());
+                // 文件名是用户做决定最关心的信息，用醒目的框展示（含文件名/大小）。
+                let mut lines = vec![format!(
+                    "收到文件传输请求：{} 个文件，共 {total_size} 字节",
+                    files.len()
+                )];
                 for f in &files {
-                    println!("      - {} ({} 字节)", f.name, f.size);
+                    lines.push(format!("  • {} ({} 字节)", f.name, f.size));
                 }
+                prompt_box(&lines);
+
                 if cfg.auto_accept {
                     let _ = cmd_tx.try_send(Command::Decide { task_id: task_id.clone(), accept: true });
                     println!("[自动接收] 已接受");
                     continue;
                 }
-                print!("接受? [y/N] ({}s 内不输入=拒绝本次，服务继续待机): ",
+                let names = files.iter().map(|f| f.name.clone()).collect::<Vec<_>>().join(", ");
+                print!("\x1b[36m接受 [{names}]? [y/N] ({}s 内不输入=拒绝本次，服务继续待机): \x1b[0m",
                     recv_service::ASK_TIMEOUT.as_secs());
                 let _ = io::stdout().flush();
                 match read_line(recv_service::ASK_TIMEOUT)? {

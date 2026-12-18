@@ -113,14 +113,25 @@ where
     I: IntoIterator<Item = &'a bluer::Uuid>,
 {
     let uuid_str: Vec<String> = uuids.into_iter().map(|u| u.to_string()).collect();
-    info!(
-        "[CAP][SCAN-DEV] addr={} name={:?} rssi={} uuids=[{}] mta={}",
-        addr,
-        name,
-        rssi,
-        uuid_str.join(","),
-        mta
-    );
+    // MTA 设备是发现链路的核心信号，用 info；非 MTA 的普通 BLE 设备只作背景观测，
+    // 降到 debug，避免默认 info 级别下刷屏淹没判别信息。
+    if mta {
+        info!(
+            "[CAP][SCAN-DEV] addr={} name={:?} rssi={} uuids=[{}] mta=true",
+            addr,
+            name,
+            rssi,
+            uuid_str.join(",")
+        );
+    } else {
+        tracing::debug!(
+            "[CAP][SCAN-DEV] addr={} name={:?} rssi={} uuids=[{}] mta=false",
+            addr,
+            name,
+            rssi,
+            uuid_str.join(",")
+        );
+    }
 }
 
 /// 收集一次设备属性，返回是否发现 MTA 设备。
