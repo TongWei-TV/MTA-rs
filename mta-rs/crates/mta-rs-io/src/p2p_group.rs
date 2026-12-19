@@ -34,8 +34,10 @@ pub struct StoredGroup {
     pub id: String,
     /// 热点名（DIRECT-xx-<主机名>）。
     pub ssid: String,
-    /// 工作频率（MHz）。
-    pub freq: u32,
+    /// 热点密码；与 SSID 同生命周期，分组未删除前保持不变。
+    /// 旧配置可能没有该字段，由上层在首次复用时的迁移逻辑补生成并写回。
+    #[serde(default)]
+    pub psk: String,
     /// 网卡身份（永久 MAC + 接口名），用于检测是否换网卡。
     #[serde(default)]
     pub nic: NicIdentity,
@@ -115,7 +117,11 @@ pub fn load_from(path: &Path) -> Option<StoredGroup> {
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     let id = normalize_id(v.get("id")?)?;
     let ssid = v.get("ssid")?.as_str()?.to_string();
-    let freq = v.get("freq").and_then(|f| f.as_u64()).unwrap_or(0) as u32;
+    let psk = v
+        .get("psk")
+        .and_then(|p| p.as_str())
+        .unwrap_or("")
+        .to_string();
     let nic = v
         .get("nic")
         .and_then(|n| serde_json::from_value::<NicIdentity>(n.clone()).ok())
@@ -128,7 +134,7 @@ pub fn load_from(path: &Path) -> Option<StoredGroup> {
     if id.is_empty() || ssid.is_empty() || nic.mac.is_empty() {
         return None;
     }
-    Some(StoredGroup { id, ssid, freq, nic })
+    Some(StoredGroup { id, ssid, psk, nic })
 }
 
 /// 归一化设备级 id：字符串取前 16 字符；旧的字节数组按 hex 展开后取前 16 字符
@@ -216,14 +222,17 @@ mod tests {
         let g = StoredGroup {
             id: "137898b99b2b4ee".into(),
             ssid: "DIRECT-91-HP".into(),
-            freq: 2412,
+            psk: "Abcd1234".into(),
             nic: NicIdentity {
                 mac: "c0:b5:d7:59:0f:cf".into(),
                 ifname: "wlp2s0".into(),
             },
         };
         save_to(&path, &g).unwrap();
-        assert_eq!(load_from(&path), Some(g));
+        assert_eq!(load_from(&path), Some(g.clone()));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"psk\": \"Abcd1234\""), "PSK 应持久化: {text}");
+        assert!(!text.contains("\"freq\""), "新格式不应再保存 freq: {text}");
 
         // 3) 删除后 → None（对应 reset）
         std::fs::remove_file(&path).unwrap();
@@ -251,7 +260,7 @@ mod tests {
         .unwrap();
         let g = load_from(&path).expect("旧格式应可加载");
         assert_eq!(g.ssid, "DIRECT-42-MTA-Debian");
-        assert_eq!(g.freq, 5745);
+        assert!(g.psk.is_empty(), "旧格式没有 PSK，由上层补生成");
         assert_eq!(g.nic.mac, "c0:b5:d7:59:0f:cf");
         assert!(g.nic.ifname.is_empty());
         assert_eq!(g.id, "0123456789abcdef");
@@ -260,6 +269,7 @@ mod tests {
         save_to(&path, &g).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("\"bssid\""), "新格式不应再出现 bssid: {text}");
+        assert!(!text.contains("\"freq\""), "新格式不应再保存 freq: {text}");
         assert_eq!(load_from(&path), Some(g));
 
         // 更旧的字节数组 id 也应归一化回字符串（16 字节 → hex 前 16 字符）
@@ -295,7 +305,7 @@ mod tests {
         let g = StoredGroup {
             id: "0123456789abcdef".into(),
             ssid: "DIRECT-42-MTA-Debian".into(),
-            freq: 5745,
+            psk: "Z9yxW8vu".into(),
             nic: NicIdentity {
                 mac: "c0:b5:d7:59:0f:cf".into(),
                 ifname: "wlp2s0".into(),

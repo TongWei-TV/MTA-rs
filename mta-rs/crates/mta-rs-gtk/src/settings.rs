@@ -233,6 +233,33 @@ pub fn present(ui: &Rc<Ui>) {
     send_group.set_title("发送");
     send_group.set_description(Some("手机接收本机文件时的行为"));
 
+    // 写凭据后接收端未接入 GO 时，是否自动重发 P2pInfo。
+    let resend_credentials = adw::SwitchRow::new();
+    resend_credentials.set_title("自动重发凭据");
+    resend_credentials.set_subtitle(
+        "写入 P2pInfo 后每 5 秒检查接收端是否接入 GO；未接入则自动重写凭据，最多 12 次。\
+         关闭后不再重发，连续 12 次未接入仍会判定接收端超时。",
+    );
+    resend_credentials.set_active(ui.config.borrow().auto_resend_credentials);
+    {
+        let ui = ui.clone();
+        resend_credentials.connect_active_notify(move |row| {
+            let active = row.is_active();
+            if active == ui.config.borrow().auto_resend_credentials {
+                return;
+            }
+            ui.config.borrow_mut().auto_resend_credentials = active;
+            {
+                let cfg = ui.config.borrow();
+                if let Err(e) = crate::config::save(&cfg) {
+                    tracing::warn!("保存配置失败: {e}");
+                }
+            }
+            tracing::info!("[SETTINGS] 自动重发凭据 = {active}");
+        });
+    }
+    send_group.add(&resend_credentials);
+
     // 开关：是否允许用普通 AP 冒充 P2P GO。
     // 仅在网卡不支持 P2P 时生效；支持 P2P 时发送面板会自动走 Wi-Fi Direct。
     let ap_emulation = adw::SwitchRow::new();

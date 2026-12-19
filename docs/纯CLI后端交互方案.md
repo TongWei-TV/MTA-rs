@@ -1,6 +1,6 @@
 # mta-rs 纯 CLI 后端交互方案（单仓多前端架构）
 
-> 状态：方案设计（2026-12-18），尚未实现。
+> 状态：设计基线（2026-12-18）；CLI 已按本文件的 Event/Command 契约实现，实际行为以当前 `mta-rs-cli` 代码为准。
 > 目标：项目整体改名 `mta-rs`（目录 `mta-rs/`、crate `mta-rs-*`、单二进制 `mta-rs`、配置/D-Bus/systemd 标识符全部统一）；**一个仓库、一个分支，同时提供多个前端**：CLI（默认）与 GTK（可选）。
 > **架构决策变更（2026-12-18）**：放弃原"切 `mta-rs-gtk` 分支"方案，改为**单仓多前端**——后端只有一份，CLI 与 GTK 是同一组 `Event`/`Command` API 的两个消费者；任何第三方也能按同一契约实现新 GUI 前端（Qt/egui/Web/TUI），无需改后端、无需分支同步。
 > 原则：**后端逻辑（协议/状态机/传输）零改动**；改名是机械替换，前端只是把 Event/Command 通道接到各自的 UI 上。
@@ -56,7 +56,7 @@ mta-rs --help / --version
 - `mta-rs receive` = 默认模式的显式别名，方便脚本里写清楚；
 - `mta-rs send` = 基于 `send_capture.rs` 改写的通用发送（见 §3.2），**不带 `--device` 时自带扫描 + 交互式选机**，因此不再单列 `scan` 子命令；
 - 单二进制优势：一套安装路径、一个 man/--help 入口、setcap 只给一个文件（P2P GO 需要 CAP_NET_ADMIN）；
-- 实现位置：新建 `crates/mta-rs-cli/src/main.rs`（一个 bin），依赖 `mta-rs-{core,io,receiver,sender}` 四个 lib crate，内部按子命令分发到各 service；旧 `receive`/`send_capture` bin 保留作诊断工具（不被安装）。
+- 实现位置：新建 `crates/mta-rs-cli/src/main.rs`（一个 bin），依赖 `mta-rs-{core,io,receiver,sender}` 四个 lib crate，内部按子命令分发到各 service；旧 `receive` bin 保留作诊断工具（不被安装）；`capture`/`send_capture` 已移到独立工程 `mta-rs-capture/`，不加入主 workspace 构建。
 
 ### 2.2 接收端终端会话示例
 
@@ -64,7 +64,7 @@ mta-rs --help / --version
 $ mta-rs --dir ~/下载/MTAShare        # 等价于 mta-rs receive --dir ...
 [10:30:01] 适配器 hci0 (C0:B5:D7:59:0F:D0)，广播已启动
 [10:30:01] 设备名 MTA-Debian；手机：蓝牙 → 互传 → 点 MTA-Debian → 发送
-[10:30:01] 输入 y 接受 / n 拒绝 / q 退出；Ctrl-C 同 q
+[10:30:01] 输入 y 接受 / n 拒绝；Ctrl-C 立即断开发送端并清理后退出
 
 [10:30:45] [REQ] task=12345 文件 2 个，共 3,245,678 字节
               1. IMG_20261218.jpg (3,200,000 字节)
@@ -79,7 +79,7 @@ $ mta-rs --dir ~/下载/MTAShare        # 等价于 mta-rs receive --dir ...
 - **超时只针对单次传输的 y/n 询问**：手机发来文件 → `SessionEvent::Request` → 打印清单 → stdin 读一行 → `Command::Decide{task_id, accept}`；若用户不回应，仅这**一次请求**被拒绝，服务继续待机，手机可再发一次；
 - 进度/结果由 `SessionEvent::{Progress,Saved,Failed,Incomplete,PeerTerminated}` 直接打印；
 - 传输中按 `c` + 回车 → `Command::CancelTransfer{task_id}`（只取消当前传输）；
-- `q`/Ctrl-C → `Command::Shutdown`（退出服务）；
+- Ctrl-C → `Command::ForceShutdown`（立即断开 BLE、取消传输、注销广播/GATT 后退出；CLI 不走优雅关闭）；
 - y/n 不回应时**完全沿用后端 `ASK_TIMEOUT=120s`**（CLI 不设本地超时、不主动回拒绝），由后端 `DecisionHub::ask()` 兜底按拒绝处理；只影响这一次请求，**不停止广播/GATT**，手机可重发。
 
 ### 2.3 发送端终端会话示例
@@ -109,7 +109,8 @@ $ mta-rs send ~/Pictures/a.jpg
 - 这部分只是 `mta-rs send` 前端薄壳（得到 `FoundDevice` 的方式），构造 `SendJob` 与调 `service::spawn` 不变，**对 GUI 接口零影响**。
 
 - 进度来自 `mta-rs-sender::Event::{Preparing,WaitingReceiver,RequestSent,Progress,Completed,...}`；
-- 发送中 Ctrl-C → 置位 `SendJob.cancel`（AtomicBool），后端先发 `status type=3 reason="user refuse"` 再收尾。
+- 发送中 Ctrl-C → 置位 `SendJob.cancel`（AtomicBool），后端先发 `status type=3 reason="user refuse"` 再收尾；
+- 发送完成后不自动退出：提示“是否结束本次任务？[Y/n]（n=继续发送，Ctrl-C=清理并退出）”。无论退出还是继续，都先断开本次建立的 BLE 连接；输入 `n` 回到选机流程，不复用已完成会话的蓝牙连接。
 
 ## 3. 实现映射（复用现成 API，不改后端）
 
@@ -122,7 +123,7 @@ $ mta-rs send ~/Pictures/a.jpg
 | `Event::Session(SessionEvent::Request{task_id,files,total_size})` | 打印清单，stdin 读 y/n |
 | `Command::Decide{task_id, accept}` | 用户的 y/n 回传 |
 | `Command::CancelTransfer{task_id}` | 传输中按 c |
-| `Command::Shutdown` | q / Ctrl-C |
+| `Command::ForceShutdown` | Ctrl-C（立即清理，CLI 不走优雅关闭） |
 | `SessionCtl.ask: AskFn`（`events.rs:72`） | **备选**：也可把 stdin 询问做成 AskFn 注入，但 `Command::Decide` 路径已通，优先用它，避免第二条询问路径 |
 
 改动量：约 50 行（参数解析 + stdin 循环分支）。
@@ -148,7 +149,7 @@ $ mta-rs send ~/Pictures/a.jpg
 
 ### 3.4 设置模块迁移（关键：从 GTK crate 搬到 core）
 
-**现状问题**：用户配置 `Config`（download_dir / auto_accept / encrypt_receive / autostart / device_name / ap_p2p_emulation / adv_brand / log_level）目前定义在 `mta-rs-gtk/src/config.rs`，且用 `glib::user_config_dir()` 等 5 处 glib 路径函数。无 GUI 后 CLI 无法使用它。
+**现状问题**：用户配置 `Config`（download_dir / auto_accept / encrypt_receive / autostart / device_name / auto_resend_credentials / shutdown_timeout_secs / ap_p2p_emulation / adv_brand / log_level）目前定义在 `mta-rs-gtk/src/config.rs`，且用 `glib::user_config_dir()` 等 5 处 glib 路径函数。无 GUI 后 CLI 无法使用它。
 
 **做法**：把 `config.rs` 搬到 `mta-rs-core/src/config.rs`，**去掉 glib 依赖，改纯 std 实现**：
 - `config_dir()` = `XDG_CONFIG_HOME`（缺省 `~/.config`）/ `mta-rs`；
@@ -318,7 +319,7 @@ $ mta-rs config set adv_brand
 2. **起服务**：调 `service::spawn`（进程内线程），或——若未来要跨进程——把这两个通道换成 D-Bus/Unix socket，后端 API 契约不变；
 3. **消费 Event**：按变体渲染（终端打印 / GTK 通知托盘 / Web push），**不得忽略 `AdvRetrying`、`Power`、`Ble` 的语义**（见 receiver `Event` 注释：关蓝牙时心跳仍报实例 1，UI 要忽略）；
 4. **回传 Command**：用户决定只能是上表变体；`ASK_TIMEOUT=120s` 内不回 `Decide` 后端自动拒绝；
-5. **生命周期**：退出必须发 `Command::Shutdown`，等 JoinHandle 结束再退出（释放广播/GATT/P2P 组）。
+5. **生命周期**：CLI Ctrl-C 发 `Command::ForceShutdown`，由后端断 BLE、取消会话、注销广播/GATT 并清理 P2P 组，等 JoinHandle 结束再退出；GUI 退出使用带超时的 `Command::Shutdown`。
 
 ### 4.3 未来跨进程前端的预留（本次不做）
 

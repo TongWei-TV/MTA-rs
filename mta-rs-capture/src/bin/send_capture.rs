@@ -67,6 +67,7 @@ async fn main() -> Result<()> {
         files: vec![file],
         sender_name: mta_rs_core::system_device_name(),
         ap_p2p_emulation: true,
+        auto_resend_credentials: true,
         cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let handle = service::spawn(job, tx);

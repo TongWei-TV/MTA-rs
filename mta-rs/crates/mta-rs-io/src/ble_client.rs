@@ -14,7 +14,7 @@ use tokio::time::timeout;
 use tracing::{info, warn};
 
 use mta_rs_core::{CHAR_P2P_UUID, CHAR_STATUS_UUID, SERVICE_UUID};
-use crate::capture::{hex, json_fields, printable};
+use crate::capture::{hex, printable};
 
 /// 单次 BLE 连接超时。接收端 BLE 随机地址变化后，BlueZ 对旧地址的 Connect 会挂起
 /// 约 2 分钟才报错（"the target object was either not present or removed"），
@@ -162,9 +162,6 @@ async fn read_device_info_once(
                 // ===== [CAP] 采集点：本机作为 central 从接收端读到的 CHAR_STATUS =====
                 info!("[CAP][SEND-BLE-READ][CHAR_STATUS] 接收端返回 {} 字节 HEX={}", raw.len(), hex(&raw));
                 info!("[CAP][SEND-BLE-READ][CHAR_STATUS] 文本 = {}", printable(&raw));
-                if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                    info!("[CAP][SEND-BLE-READ][CHAR_STATUS] 全部字段(含未知):\n{}", json_fields(&v));
-                }
                 let info: Value = match serde_json::from_str(&text) {
                     Ok(v) => v,
                     Err(e) => {
@@ -201,7 +198,6 @@ pub async fn write_p2p_info(dev: &Device, info: &Value) -> Result<()> {
     info!("[CAP][SEND-BLE-WRITE][CHAR_P2P] 写入 {} 字节 HEX={}", text.len(), hex(text.as_bytes()));
     info!("[CAP][SEND-BLE-WRITE][CHAR_P2P] 文本 = {text}");
     if let Ok(v) = serde_json::from_str::<Value>(&text) {
-        info!("[CAP][SEND-BLE-WRITE][CHAR_P2P] 全部字段(含未知):\n{}", json_fields(&v));
         if v.get("key").and_then(|k| k.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
             info!("[CAP][SEND-BLE-WRITE][CHAR_P2P] ⚠ key 非空 → ssid/psk/mac 为 AES-256-CTR 密文(base64)；port 明文");
         } else {

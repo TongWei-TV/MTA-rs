@@ -23,7 +23,7 @@ use mta_rs_core::{
 };
 
 use crate::events::{FileMeta, SessionCtl, SessionEvent};
-use crate::capture::{hex, hexdump, json_fields, printable};
+use crate::capture::{hex, hexdump, printable};
 use crate::wsframe::{make_frame, rand_bytes, read_frame};
 
 type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
@@ -675,9 +675,6 @@ pub async fn run_session(
             "[CAP][WSS-MSG] 解析: kind={} id={} name={}",
             msg.kind, msg.id, msg.name
         );
-        if let Some(p) = &msg.payload {
-            info!("[CAP][WSS-MSG] payload 全部字段(含未知):\n{}", json_fields(p));
-        }
         if msg.kind != "action" {
             continue;
         }
@@ -987,9 +984,6 @@ pub async fn handle_p2p_with(payload: &[u8], out_dir: &Path, ctl: &SessionCtl) {
     // 尝试从首个 '{' 截取（兼容前导字节）
     let ptext = String::from_utf8_lossy(payload);
     let pjson = &ptext[ptext.find('{').unwrap_or(0)..];
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(pjson) {
-        info!("[CAP][P2P] 全部字段(含未知):\n{}", json_fields(&v));
-    }
     let info: P2pInfo = match serde_json::from_slice(payload) {
         Ok(v) => v,
         Err(e) => {

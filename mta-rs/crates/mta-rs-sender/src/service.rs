@@ -26,6 +26,8 @@ pub struct SendJob {
     pub sender_name: String,
     /// 设置里是否允许不支持 P2P 时用普通 AP 冒充。
     pub ap_p2p_emulation: bool,
+    /// 设置里是否允许接收端未接入时自动重发凭据。
+    pub auto_resend_credentials: bool,
     /// 用户取消发送（先发 status 再断网）。
     pub cancel: Arc<AtomicBool>,
 }
@@ -125,47 +127,57 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
     let mut via_helper = false;
     let group = match mode {
         SendLinkMode::P2pGo => {
+            let bands = preferred_bands(job.device.flags);
+            info!(
+                "[SEND-SVC] 对端 flags={:?}，创建 GO 频段尝试顺序={:?}",
+                job.device.flags, bands
+            );
             // 优先 root helper：独立 supplicant + persistent 凭据，稳定且不需读密码。
             let helper_result = if mta_rs_io::p2p_helper::available().await {
-                // SSID/id/bssid/freq 复用分组配置；PSK 不持久化，每次随机生成。
+                // SSID/id/PSK/bssid 复用持久化分组；PSK 与 SSID 同生命周期。
                 let stored = p2p_go::prepare_group(&ifname).await;
-                let fresh_psk = p2p_go::random_psk();
-                info!("[SEND-SVC] 本次会话随机 PSK={fresh_psk}（不写入 p2p_group.json）");
-                mta_rs_io::p2p_helper::create_group(
-                    &ifname,
-                    &stored.id,
-                    &stored.ssid,
-                    &fresh_psk,
-                    stored.freq,
-                )
-                .await
+                let mut result: Option<Result<p2p_go::GroupInfo>> = None;
+                for band in bands {
+                    match mta_rs_io::p2p_helper::create_group(
+                        &ifname,
+                        &stored.id,
+                        &stored.ssid,
+                        &stored.psk,
+                        *band,
+                    )
+                    .await
+                    {
+                        Ok(g) => {
+                            result = Some(Ok(g));
+                            break;
+                        }
+                        Err(e) => {
+                            if *band == 5 && bands.len() > 1 {
+                                warn!(
+                                    "[SEND-SVC] helper 5GHz 建组失败，回退 2.4GHz: {e:#}"
+                                );
+                            } else {
+                                result = Some(Err(e));
+                            }
+                        }
+                    }
+                }
+                result.unwrap_or_else(|| Err(anyhow!("helper 未尝试任何频段")))
             } else {
                 Err(anyhow!("P2P helper 未安装或未启动，使用本地建组"))
             };
             match helper_result {
                 Ok(g) => {
                     via_helper = true;
-                    // 实际工作频率与持久化值不同时才回写（helper 可能按当前能力
-                    // 重选了信道）；相同则不动配置文件。
-                    if let Some(mut st) = mta_rs_io::p2p_group::load() {
-                        if st.freq != g.freq {
-                            let old_freq = st.freq;
-                            st.freq = g.freq;
-                            match mta_rs_io::p2p_group::save(&st) {
-                                Ok(()) => info!(
-                                    "[SEND-SVC] 实际频率 {}MHz 与持久化值 {}MHz 不同，已回写 p2p_group.json",
-                                    g.freq, old_freq
-                                ),
-                                Err(e) => warn!("[SEND-SVC] 回写实际频率失败: {e}"),
-                            }
-                        }
-                    }
-                    info!("[SEND-SVC] P2P GO 由 root helper 建立: ssid={} bssid={}", g.ssid, g.mac);
+                    info!(
+                        "[SEND-SVC] P2P GO 由 root helper 建立: ssid={} bssid={} freq={}MHz",
+                        g.ssid, g.mac, g.freq
+                    );
                     g
                 }
                 Err(e) => {
-                    warn!("[SEND-SVC] helper 建组不可用，回退本地路径: {e:#}");
-                    match p2p_go::start_p2p_group(&ifname).await {
+                    warn!("[SEND-SVC] helper 建组失败，回退本地路径: {e:#}");
+                    match p2p_go::start_p2p_group(&ifname, bands).await {
                         Ok(g) => g,
                         Err(e) => {
                             p2p_go::stop_group(&ifname).await;
@@ -305,11 +317,11 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
         return Err(e);
     }
 
-    // 3.5) 接收端接入兜底：写凭据后每 2 秒检查 GO 接口关联数。
+    // 3.5) 接收端接入兜底：写凭据后每 5 秒检查 GO 接口关联数。
     //      无接入 → 重写一次 P2pInfo（接收端可能把新 id 当陌生设备首次不响应）；
     //      一旦检出设备接入立即停止检查，之后只等服务端会话结果，
     //      握手/下载/超时由 server 自己管理，不再轮询 GO 接口。
-    //      连续 5 次检查仍无接入 → 判定接收端超时，中止本次传输。
+    //      连续 12 次检查仍无接入 → 判定接收端超时，中止本次传输。
     let mut rewrites: u32 = 0;
     let result: Result<()> = if mode == SendLinkMode::P2pGo {
         let mut server_result: Option<Result<()>> = None;
@@ -323,27 +335,35 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
                     });
                     break;
                 }
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
             }
             if go_station_count().await > 0 {
                 info!("[SEND] 接收端已接入，停止检查，开始等待握手/下载");
                 break;
             }
             rewrites += 1;
-            info!("[SEND] 第 {rewrites}/5 次检查：GO 接口无接入，重写一次 P2pInfo");
-            if let Err(e) = ble_client::write_p2p_info(&ble_dev, &info_json).await {
-                warn!("[SEND] 原 BLE 连接重写失败，重连后再写: {e:#}");
-                match ble_client::read_device_info(&ble_adapter, ble_addr).await {
-                    Ok((dev2, _)) => {
-                        if let Err(e) = ble_client::write_p2p_info(&dev2, &info_json).await {
-                            warn!("[SEND] 凭据重写失败: {e:#}");
+            if job.auto_resend_credentials {
+                info!("[SEND] 第 {rewrites}/12 次检查：GO 接口无接入，重写一次 P2pInfo");
+                if let Err(e) = ble_client::write_p2p_info(&ble_dev, &info_json).await {
+                    warn!("[SEND] 原 BLE 连接重写失败，重连后再写: {e:#}");
+                    match ble_client::read_device_info(&ble_adapter, ble_addr).await {
+                        Ok((dev2, _)) => {
+                            if let Err(e) = ble_client::write_p2p_info(&dev2, &info_json).await {
+                                warn!("[SEND] 凭据重写失败: {e:#}");
+                            }
                         }
+                        Err(e) => warn!("[SEND] 重连 BLE 失败，跳过本次重写: {e:#}"),
                     }
-                    Err(e) => warn!("[SEND] 重连 BLE 失败，跳过本次重写: {e:#}"),
                 }
+            } else {
+                info!("[SEND] 第 {rewrites}/12 次检查：GO 接口无接入（凭据重发已关闭）");
             }
-            if rewrites >= 5 {
-                warn!("[SEND] 接收端多次未接入，重写 5 次仍无效，判定接收端超时");
+            if rewrites >= 12 {
+                if job.auto_resend_credentials {
+                    warn!("[SEND] 接收端多次未接入，重写 12 次仍无效，判定接收端超时");
+                } else {
+                    warn!("[SEND] 接收端多次未接入，凭据重发已关闭，判定接收端超时");
+                }
                 server.abort();
                 let _ = tokio::time::timeout(Duration::from_secs(2), &mut forward).await;
                 forward.abort();
@@ -352,7 +372,14 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
                     reason: "接收端超时：接收端未连上本机热点。请确认接收端已打开「互传」并处于接收界面".into(),
                 });
                 emit(Event::Finished);
-                return Err(anyhow!("接收端多次未接入，重写 5 次后已中止本次传输"));
+                return Err(anyhow!(
+                    "接收端多次未接入，{}后已中止本次传输",
+                    if job.auto_resend_credentials {
+                        "重写 12 次"
+                    } else {
+                        "凭据重发已关闭"
+                    }
+                ));
             }
         }
         match server_result {
@@ -422,6 +449,16 @@ async fn cleanup_group(ifname: &str, via_helper: bool) {
         }
     } else {
         p2p_go::stop_group(ifname).await;
+    }
+}
+
+/// 按对端广播 flags 选择建组频段：bit0=支持 5G 时先 5GHz、失败回退 2.4GHz；
+/// 未知或不支持 5G 时直接使用 2.4GHz。具体信道由 wpa_supplicant 选。
+fn preferred_bands(flags: Option<u8>) -> &'static [u32] {
+    if flags.map_or(false, |f| f & 0x01 != 0) {
+        &[5, 2]
+    } else {
+        &[2]
     }
 }
 

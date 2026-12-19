@@ -180,6 +180,7 @@ impl Ui {
                             files: intent.files.clone(),
                             sender_name: intent.sender_name.clone(),
                             ap_p2p_emulation: intent.ap_p2p_emulation,
+                            auto_resend_credentials: intent.auto_resend_credentials,
                             cancel: intent.cancel.clone(),
                         },
                         ev_tx,

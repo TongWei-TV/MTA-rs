@@ -22,7 +22,7 @@ use tracing::{info, warn};
 use mta_rs_core::sender::{SenderProtocol, State, Step};
 use mta_rs_core::SendRequest;
 
-use crate::capture::{hex, hexdump, json_fields};
+use crate::capture::{hex, hexdump};
 use crate::wsframe::{make_frame, read_frame};
 
 /// 会话配置。
@@ -349,9 +349,6 @@ pub async fn run_session(
     let ws_active = Arc::new(AtomicBool::new(false));
     // 等待首连接的超时：一旦 WS 建立，后续由 handle_ws 自己管理超时和取消。
     let accept_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
-    // 每 5s 记录一次 GO 接口的关联设备数（仅 WS 握手前），
-    // 区分「接收端没连热点」还是「连上了没 DHCP/TCP」。
-    let mut next_station_report = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut download_done_at: Option<tokio::time::Instant> = None;
     let final_outcome: Option<SessionOutcome>;
 
@@ -456,17 +453,6 @@ pub async fn run_session(
                     }
                 });
             }
-            _ = tokio::time::sleep_until(next_station_report) => {
-                if ws_active.load(std::sync::atomic::Ordering::SeqCst) {
-                    // WS 握手已开始：不再轮询 GO 接口，停掉定时报告直到会话结束。
-                    next_station_report = tokio::time::Instant::now()
-                        + std::time::Duration::from_secs(3600);
-                } else {
-                    log_station_state().await;
-                    next_station_report = tokio::time::Instant::now()
-                        + std::time::Duration::from_secs(5);
-                }
-            }
             _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
                 // 轮询取消标志（AtomicBool 不能直接 select）。
             }
@@ -503,9 +489,6 @@ async fn handle_ws(
         // ===== [CAP] 采集点：本机主动发出的第一条 WS 消息 =====
         info!("[CAP][SEND-WS-MSG] 本机发出: {raw}");
         info!("[CAP][SEND-WS-MSG] HEX={}", hex(raw.as_bytes()));
-        if let Some(v) = mta_rs_core::parse_msg(&raw).and_then(|m| m.payload) {
-            info!("[CAP][SEND-WS-MSG] payload 全部字段(含未知):\n{}", json_fields(&v));
-        }
         write_text(stream, &raw).await?;
     }
 
@@ -580,9 +563,6 @@ async fn handle_ws(
         info!("[CAP][SEND-WS-MSG] 接收端发来文本: {text}");
         if let Some(m) = mta_rs_core::parse_msg(&text) {
             info!("[CAP][SEND-WS-MSG] 解析: kind={} id={} name={}", m.kind, m.id, m.name);
-            if let Some(v) = &m.payload {
-                info!("[CAP][SEND-WS-MSG] payload 全部字段(含未知):\n{}", json_fields(v));
-            }
         }
         info!("[SEND] << {text}");
         match protocol.on_msg(&text) {
@@ -618,9 +598,6 @@ async fn handle_ws(
                 // ===== [CAP] 采集点：本机发出的 sendRequest =====
                 info!("[CAP][SEND-WS-MSG] 本机发出 sendRequest: {raw}");
                 info!("[CAP][SEND-WS-MSG] HEX={}", hex(raw.as_bytes()));
-                if let Some(v) = mta_rs_core::parse_msg(&raw).and_then(|m| m.payload) {
-                    info!("[CAP][SEND-WS-MSG] payload 全部字段(含未知):\n{}", json_fields(&v));
-                }
                 write_text(stream, &raw).await?;
                 task_id = Some(config.task_id.clone());
                 request_sent_at = Some(tokio::time::Instant::now());
@@ -848,48 +825,5 @@ mod tests {
             ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
-    }
-}
-
-/// 记录 P2P GO 接口当前的关联设备，用于区分「接收端没连上热点」与「连上了但没发起业务连接」。
-async fn log_station_state() {
-    let devs = match tokio::process::Command::new("/usr/sbin/iw")
-        .arg("dev")
-        .output()
-        .await
-    {
-        Ok(o) => o,
-        Err(_) => return,
-    };
-    let text = String::from_utf8_lossy(&devs.stdout).to_string();
-    let ifaces: Vec<String> = text
-        .lines()
-        .filter_map(|l| {
-            let rest = l.trim().strip_prefix("Interface ")?;
-            rest.starts_with("p2p-").then(|| rest.trim().to_string())
-        })
-        .collect();
-    if ifaces.is_empty() {
-        info!("[SEND] 等待中：未找到 P2P GO 接口（GO 可能已拆除）");
-        return;
-    }
-    for ifname in ifaces {
-        let out = tokio::process::Command::new("/usr/sbin/iw")
-            .args(["dev", &ifname, "station", "dump"])
-            .output()
-            .await;
-        let stations: Vec<String> = out
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .filter_map(|l| l.strip_prefix("Station ").map(|a| a.trim().to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if stations.is_empty() {
-            info!("[SEND] 等待中：GO 接口 {ifname} 暂无接收端接入（接收端还没连上热点）");
-        } else {
-            info!("[SEND] 等待中：GO 接口 {ifname} 已接入 {stations:?}（等 DHCP 与 TCP 连接）");
-        }
     }
 }

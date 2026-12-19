@@ -64,6 +64,8 @@ pub struct SendIntent {
     pub link_mode: SendLinkMode,
     /// 设置里是否允许不支持 P2P 时用普通 AP 冒充。
     pub ap_p2p_emulation: bool,
+    /// 设置里是否允许接收端未接入时自动重发凭据。
+    pub auto_resend_credentials: bool,
     /// 本面板的取消标志：服务端在传输中检查它并先发 status 再断网。
     pub cancel: Arc<AtomicBool>,
 }
@@ -113,14 +115,17 @@ pub fn present(ui: &Rc<Ui>, files: Vec<PathBuf>) {
     {
         let tx = ui.send_tx.clone();
         let sender_name = ui.device_display_name();
+        let config = ui.config.clone();
         panel.set_device_selected_callback(Rc::new(
             move |device, files, link_mode, ap_p2p_emulation, cancel| {
+                let auto_resend_credentials = config.borrow().auto_resend_credentials;
                 let _ = tx.try_send(SendIntent {
                     device: device.clone(),
                     files: files.to_vec(),
                     sender_name: sender_name.clone(),
                     link_mode,
                     ap_p2p_emulation,
+                    auto_resend_credentials,
                     cancel,
                 });
             },

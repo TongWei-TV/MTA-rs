@@ -9,10 +9,6 @@ description = "MTA 发送端装配层：BLE central + P2P GO + WSS/HTTPS 服务"
 name = "mta_rs_sender"
 path = "src/lib.rs"
 
-[[bin]]
-name = "send_capture"
-path = "src/bin/send_capture.rs"
-
 [dependencies]
 mta-rs-core = { path = "../mta-rs-core" }
 mta-rs-io = { path = "../mta-rs-io" }

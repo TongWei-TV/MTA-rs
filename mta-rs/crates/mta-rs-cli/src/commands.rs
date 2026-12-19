@@ -365,6 +365,7 @@ pub fn send(files: &[String], opts: &Opts) -> Result<()> {
             files: paths.clone(),
             sender_name: sender_name.clone(),
             ap_p2p_emulation,
+            auto_resend_credentials: cfg.auto_resend_credentials,
             cancel: cancel.clone(),
         };
         let (tx, rx) = unbounded::<SendEvent>();
@@ -599,6 +600,10 @@ pub fn config(args: &[String]) -> Result<()> {
             println!("autostart        = {}", mta_rs_core::config::autostart_enabled());
             println!("device_name      = {}", c.device_name);
             println!("ap_p2p_emulation = {}", c.ap_p2p_emulation);
+            println!(
+                "auto_resend_credentials = {}",
+                c.auto_resend_credentials
+            );
             println!("adv_brand        = 0x{:02x} ({})", c.adv_brand,
                 mta_rs_core::brand::brand_name(c.adv_brand));
             println!("log_level        = {}", c.log_level);
@@ -619,6 +624,7 @@ pub fn config(args: &[String]) -> Result<()> {
                 "autostart" => mta_rs_core::config::autostart_enabled().to_string(),
                 "device_name" => c.device_name.clone(),
                 "ap_p2p_emulation" => c.ap_p2p_emulation.to_string(),
+                "auto_resend_credentials" => c.auto_resend_credentials.to_string(),
                 "adv_brand" => format!("0x{:02x}", c.adv_brand),
                 "log_level" => c.log_level.to_string(),
                 "shutdown_timeout_secs" => c
@@ -654,13 +660,17 @@ pub fn config(args: &[String]) -> Result<()> {
                             .unwrap_or_else(|| "none".into())
                     );
                 }
-                "auto_accept" | "encrypt_receive" | "ap_p2p_emulation" => {
+                "auto_accept"
+                | "encrypt_receive"
+                | "ap_p2p_emulation"
+                | "auto_resend_credentials" => {
                     let v = value.ok_or_else(|| anyhow!("{key} 需要 true/false"))?;
                     let b = parse_bool(&v)?;
                     match key.as_str() {
                         "auto_accept" => c.auto_accept = b,
                         "encrypt_receive" => c.encrypt_receive = b,
-                        _ => c.ap_p2p_emulation = b,
+                        "ap_p2p_emulation" => c.ap_p2p_emulation = b,
+                        _ => c.auto_resend_credentials = b,
                     }
                     println!("{key} = {b}");
                 }

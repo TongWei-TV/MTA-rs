@@ -1,0 +1,27 @@
+[package]
+name = "mta-rs-capture"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[[bin]]
+name = "capture"
+path = "src/bin/capture.rs"
+
+[[bin]]
+name = "send_capture"
+path = "src/bin/send_capture.rs"
+
+[dependencies]
+mta-rs-core = { path = "../mta-rs/crates/mta-rs-core" }
+mta-rs-io = { path = "../mta-rs/crates/mta-rs-io" }
+mta-rs-receiver = { path = "../mta-rs/crates/mta-rs-receiver" }
+mta-rs-sender = { path = "../mta-rs/crates/mta-rs-sender" }
+anyhow = "1"
+async-channel = "2"
+ctrlc = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "sync", "process", "net", "io-util", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zbus = "5"

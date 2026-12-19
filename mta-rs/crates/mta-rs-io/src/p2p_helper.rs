@@ -3,7 +3,7 @@
 //! helper 负责 unmanaged + 独立 wpa_supplicant + persistent 建组（见
 //! `mta-rs-p2p-helper`）。本模块只做两件事：
 //! - `available()` 判断 helper 是否在线；
-//! - `create_group()` 用持久化的 SSID/PSK 调 helper 建组，返回 GroupInfo；
+//! - `create_group()` 用持久化的 SSID/PSK 与频段（2/5）调 helper 建组，返回 GroupInfo；
 //! - `destroy_group()` 发送结束拆组。
 
 use anyhow::{Context, Result};
@@ -16,7 +16,7 @@ use zbus::proxy;
 )]
 trait Helper {
     #[zbus(name = "CreateGroup")]
-    fn create_group(&self, ifname: &str, ssid: &str, psk: &str, freq: u32)
+    fn create_group(&self, ifname: &str, ssid: &str, psk: &str, band: u32)
         -> zbus::Result<(String, u32)>;
     #[zbus(name = "DestroyGroup")]
     fn destroy_group(&self) -> zbus::Result<()>;
@@ -40,7 +40,7 @@ pub async fn create_group(
     id: &str,
     ssid: &str,
     psk: &str,
-    freq: u32,
+    band: u32,
 ) -> Result<super::p2p_go::GroupInfo> {
     let conn = zbus::Connection::system()
         .await
@@ -49,7 +49,7 @@ pub async fn create_group(
         .await
         .context("找不到 P2P helper（请先安装并启动 mta-rs-p2p-helper.service）")?;
     let (bssid, actual_freq) = proxy
-        .create_group(ifname, ssid, psk, freq)
+        .create_group(ifname, ssid, psk, band)
         .await
         .context("helper CreateGroup 失败")?;
     Ok(super::p2p_go::GroupInfo {

@@ -21,7 +21,6 @@ use tracing::{info, warn};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
 use mta_rs_core::{CHAR_P2P_UUID, CHAR_STATUS_UUID, SERVICE_UUID};
-use crate::capture::json_fields;
 
 pub const APP_PATH: &str = "/org/mta/app";
 pub const SERVICE_PATH: &str = "/org/mta/app/service0";
@@ -188,7 +187,6 @@ impl P2pCharacteristic {
         let mut forward = value.clone();
         match serde_json::from_str::<serde_json::Value>(text) {
             Ok(v) => {
-                info!("[CAP][GATT-WRITE][CHAR_P2P] 全部字段(含未知):\n{}", json_fields(&v));
                 let has_key = v.get("key").and_then(|k| k.as_str()).map(|s| !s.is_empty()).unwrap_or(false);
                 if has_key {
                     let sk = self.secret.lock().ok().and_then(|mut g| g.take());

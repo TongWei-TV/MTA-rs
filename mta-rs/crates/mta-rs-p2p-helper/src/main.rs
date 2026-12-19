@@ -13,7 +13,9 @@
 //!   name=io.github.mta_rs.P2PHelper
 //!   path=/io/github/mta_rs/P2PHelper
 //!   iface=io.github.mta_rs.P2PHelper
-//!     CreateGroup(ifname, ssid, psk, freq) -> (bssid, actual_freq)
+//!     CreateGroup(ifname, ssid, psk, band) -> (bssid, actual_freq)
+//!       band=2/5 表示只要求 2.4GHz/5GHz 频段，具体信道由 wpa_supplicant 选；
+//!       actual_freq 是从 wpa_cli status 的 freq= 读出的实际 MHz。
 //!     DestroyGroup() -> ()
 //!     Active() -> bool
 
@@ -53,10 +55,10 @@ impl P2pHelper {
         ifname: String,
         ssid: String,
         psk: String,
-        freq: u32,
+        band: u32,
     ) -> zbus::fdo::Result<(String, u32)> {
         let s = self
-            .create_group_inner(&ifname, &ssid, &psk, freq)
+            .create_group_inner(&ifname, &ssid, &psk, band)
             .await
             .map_err(|e| zbus::fdo::Error::Failed(format!("{e:#}")))?;
         Ok(s)
@@ -80,10 +82,13 @@ impl P2pHelper {
         ifname: &str,
         ssid: &str,
         psk: &str,
-        freq: u32,
+        band: u32,
     ) -> Result<(String, u32)> {
-        let r = self.create_group_body(ifname, ssid, psk, freq).await;
+        let r = self.create_group_body(ifname, ssid, psk, band).await;
         if r.is_err() {
+            // 5GHz 失败后发送端会立刻以 2.4GHz 重试；先完整拆掉半成品，
+            // 避免残留 supplicant/组接口让下一次建组也失败。
+            let _ = self.destroy_group_inner().await;
             // 建组任何阶段失败都要恢复 NM 托管，不能让网卡卡在 unmanaged。
             let _ = run("nmcli", &["device", "set", ifname, "managed", "yes"]);
         }
@@ -95,7 +100,7 @@ impl P2pHelper {
         ifname: &str,
         ssid: &str,
         psk: &str,
-        freq: u32,
+        band: u32,
     ) -> Result<(String, u32)> {
         // 自愈：发现残留会话先清理（上次发送异常/应用崩溃可能没调 DestroyGroup）
         if self.state.lock().unwrap().supplicant_pid.is_some() {
@@ -105,8 +110,11 @@ impl P2pHelper {
         if !is_root() {
             return Err(anyhow!("helper 必须以 root 运行"));
         }
+        if band != 2 && band != 5 {
+            return Err(anyhow!("不支持的频段: {band}（只允许 2 或 5）"));
+        }
 
-        info!("[HELPER] CreateGroup ifname={ifname} ssid={ssid} freq={freq}");
+        info!("[HELPER] CreateGroup ifname={ifname} ssid={ssid} band={band}GHz");
 
         // 清僵尸 dnsmasq：旧版本留下的进程按 `dnsmasq.*mta-rs-wpa` 根本匹配不到，
         // 一直占着 192.168.49.1:67，新 dnsmasq 绑不上就静默退出 → 接收端拿到 OFFER
@@ -205,16 +213,19 @@ impl P2pHelper {
             ("key_mgmt", "WPA-PSK".into()),
             ("mode", "3".into()),
             ("disabled", "2".into()),
-            ("frequency", freq.to_string()),
         ] {
             wpa_cli(ifname, &["set_network", &id, k, &v])?;
         }
-        let add = wpa_cli(ifname, &["p2p_group_add", &format!("persistent={id}")]);
-        if add.is_err() {
-            // 某些版本不接受 frequency，去掉再试
-            let _ = wpa_cli(ifname, &["set_network", &id, "frequency", "0"]);
-            wpa_cli(ifname, &["p2p_group_add", &format!("persistent={id}")])?;
-        }
+        // freq=2/5 是 wpa_supplicant 的频段偏好语法；具体信道由它自动选择。
+        let add = wpa_cli(
+            ifname,
+            &[
+                "p2p_group_add",
+                &format!("persistent={id}"),
+                &format!("freq={band}"),
+            ],
+        );
+        add?;
 
         // 4. 找组接口，读实际 BSSID/频率（SSID/PSK 已知，不读密码）
         let group_ifname = wait_group_iface(ifname)?;
@@ -237,11 +248,13 @@ impl P2pHelper {
             .map(|v| v.trim().to_string())
             .filter(|v| v.len() == 17 && v.chars().filter(|c| *c == ':').count() == 5)
             .unwrap_or_else(|| bssid.clone());
+        // 凭据里必须写实际频率；不能把频段值 2/5 当成 MHz 兜底。
         let actual_freq: u32 = status
             .lines()
             .find_map(|l| l.strip_prefix("freq="))
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(freq);
+            .filter(|f| *f > 0)
+            .ok_or_else(|| anyhow!("GO status 缺少有效 freq=，无法确定实际频率"))?;
 
         // 5. 配 GO 地址 + dnsmasq DHCP
         run("ip", &["link", "set", &group_ifname, "up"])?;

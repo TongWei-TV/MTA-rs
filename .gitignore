@@ -23,6 +23,12 @@ mta-rs-new
 *.log
 .run/dbus-monitor.log
 received_files/
+# 抓包工具生成的临时目录（本地调试产物，不入库）
+.btcaptmp/
+
+# 独立采集诊断工程（不参与主 workspace 构建）
+/mta-rs-capture/target/
+/mta-rs-capture/Cargo.lock
 
 # ---- .run：本机环境脚本 / 调试产物（含 setup-gtk-sysroot.sh），不入库 ----
 /.run/*

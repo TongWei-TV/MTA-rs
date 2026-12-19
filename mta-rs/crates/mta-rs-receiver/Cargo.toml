@@ -13,10 +13,6 @@ path = "src/lib.rs"
 name = "receive"
 path = "src/bin/receive.rs"
 
-[[bin]]
-name = "capture"
-path = "src/bin/capture.rs"
-
 [dependencies]
 mta-rs-io = { path = "../mta-rs-io" }
 mta-rs-core = { path = "../mta-rs-core" }
