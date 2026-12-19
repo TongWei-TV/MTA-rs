@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -242,6 +242,7 @@ pub async fn run(
     let out_dir = Arc::new(Mutex::new(config.download_dir.clone()));
     // 进度通知"取消传输"按钮 → Command::CancelTransfer → 置位 → wss 下载循环读取
     let cancel_flag = Arc::new(AtomicBool::new(false));
+    let wss_active = Arc::new(AtomicUsize::new(0));
     let mut p2p_tasks = JoinSet::new();
     let mut shutdown_timeout: Option<Duration> = None;
     let mut force_shutdown = false;
@@ -343,7 +344,8 @@ pub async fn run(
                                 Some(ask.clone())
                             },
                             cancel_flag.clone(),
-                        );
+                        )
+                        .with_wss_counter(wss_active.clone());
                         p2p_tasks.spawn(async move {
                             mta_rs_io::wss::handle_p2p_with(&bytes, &dir, &ctl).await;
                         });
@@ -357,7 +359,9 @@ pub async fn run(
     let had_p2p = !p2p_tasks.is_empty();
     if force_shutdown {
         force_cleanup(
+            &hub,
             &cancel_flag,
+            &wss_active,
             &peer_mac,
             &mut p2p_tasks,
             &watcher,
@@ -537,10 +541,12 @@ async fn cleanup_runtime(
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
-/// 立即清理路径（CLI Ctrl-C / GUI 需要时也可发送 `Command::ForceShutdown`）：
-/// 不走 WSS 状态帧或优雅等待，先断开发送端 BLE，再中止会话并清理资源。
+/// 立即清理路径（CLI Ctrl-C / GUI 需要时也可发送 `Command::ForceShutdown`）。
+/// 已进入 WSS 阶段时先发拒绝信号（type=3）再断开发送端 BLE；否则直接中止会话并清理资源。
 async fn force_cleanup(
+    hub: &DecisionHub,
     cancel_flag: &Arc<AtomicBool>,
+    wss_active: &Arc<AtomicUsize>,
     peer_mac: &PeerMac,
     p2p_tasks: &mut JoinSet<()>,
     watcher: &JoinHandle<()>,
@@ -548,11 +554,21 @@ async fn force_cleanup(
     gatt: &GattGuard,
     had_p2p: bool,
 ) {
-    info!(
-        "[SVC] 立即关闭：{} 个会话将被中止；先断开发送端 BLE 连接…",
-        p2p_tasks.len()
-    );
-    cancel_flag.store(true, Ordering::SeqCst);
+    let wss_entered = wss_active.load(Ordering::SeqCst) > 0;
+    if wss_entered {
+        info!("[SVC] 立即关闭：检测到 WSS 阶段，先发送拒绝信号（type=3）…");
+        cancel_flag.store(true, Ordering::SeqCst);
+        // 让等待接收确认的请求按“用户拒绝”返回，并让下载循环在取消检查点发出
+        // user interrupt；留出轮询间隔与发送时间，再中止仍未结束的任务。
+        hub.reject_all();
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+    } else {
+        info!(
+            "[SVC] 立即关闭：{} 个会话将被中止；先断开发送端 BLE 连接…",
+            p2p_tasks.len()
+        );
+        cancel_flag.store(true, Ordering::SeqCst);
+    }
     disconnect_ble_peer(peer_mac).await;
     stop_p2p_tasks(p2p_tasks).await;
     cleanup_runtime(watcher, adv, gatt, had_p2p).await;

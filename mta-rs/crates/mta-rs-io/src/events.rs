@@ -72,6 +72,8 @@ pub struct SessionCtl {
     /// 当前任务被用户取消接收（进度通知的"取消传输"按钮）。
     /// `wss.rs` 在下载循环中检查它，置位后发 `user interrupt` 并停止下载。
     cancelled: Arc<std::sync::atomic::AtomicBool>,
+    /// 当前共享的 WSS 活跃会话数；接收线程用于判断强制清理时是否已进入 WSS 阶段。
+    wss_active: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl SessionCtl {
@@ -80,12 +82,34 @@ impl SessionCtl {
             events: None,
             ask: None,
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            wss_active: None,
         }
     }
 
     /// 用外部共享的取消标志构造（接收服务把 Command::CancelTransfer 连到这里）。
     pub fn with_cancel(events: Option<Sender<SessionEvent>>, ask: Option<AskFn>, cancelled: Arc<std::sync::atomic::AtomicBool>) -> Self {
-        Self { events, ask, cancelled }
+        Self {
+            events,
+            ask,
+            cancelled,
+            wss_active: None,
+        }
+    }
+
+    /// 接入共享的 WSS 活跃计数（由接收服务持有并检查）。
+    pub fn with_wss_counter(mut self, wss_active: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        self.wss_active = Some(wss_active);
+        self
+    }
+
+    /// WSS 连接建立后调用；返回的 guard 在会话退出时递减活跃计数。
+    pub(crate) fn enter_wss(&self) -> WssEnteredGuard {
+        if let Some(counter) = &self.wss_active {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        WssEnteredGuard {
+            counter: self.wss_active.clone(),
+        }
     }
 
     /// 由 UI 调用：标记当前传输被用户取消。
@@ -116,6 +140,18 @@ impl SessionCtl {
         match &self.ask {
             Some(f) => f(task_id.to_string()).await,
             None => true,
+        }
+    }
+}
+
+pub(crate) struct WssEnteredGuard {
+    counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl Drop for WssEnteredGuard {
+    fn drop(&mut self) {
+        if let Some(counter) = &self.counter {
+            counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }

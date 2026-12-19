@@ -654,6 +654,7 @@ pub async fn run_session(
         }
     }
     let mut ws = ws.ok_or_else(|| anyhow!("WSS 连接失败，放弃"))?;
+    let _wss_active = ctl.enter_wss();
 
     let result = loop {
         let raw = match tokio::time::timeout(Duration::from_secs(120), ws.recv_text()).await {
@@ -899,10 +900,17 @@ pub async fn run_session(
                         }
                         break Ok(());
                     }
+                    let dl_was_pending = dl_out.is_none();
                     let (saved_files, dl_error, cancelled) = dl_out.unwrap_or_else(|| {
                         (Vec::new(), Some("下载被取消".into()), ctl.is_cancelled())
                     });
                     if cancelled {
+                        // 只有仍在运行的任务才能 abort/await；若它已在 select 里被
+                        // poll 到完成，再 poll JoinHandle 会 panic。
+                        if dl_was_pending {
+                            dl_task.abort();
+                            let _ = dl_task.await;
+                        }
                         // 用户主动取消接收：发 type=3 user interrupt
                         let st = status_msg_typed(next_frame_id(), &task_id, 3, Some("user interrupt"));
                         info!("[WSS] >> {st}");
