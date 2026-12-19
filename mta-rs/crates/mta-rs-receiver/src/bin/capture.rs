@@ -76,7 +76,7 @@ async fn main() -> Result<()> {
     let ctrlc_tx = cmd_tx.clone();
     ctrlc::set_handler(move || {
         println!("\n收到 Ctrl-C，撤销广播与 GATT…");
-        let _ = ctrlc_tx.try_send(Command::Shutdown);
+        let _ = ctrlc_tx.try_send(Command::ForceShutdown);
     })?;
 
     let mut bt_on = true;

@@ -204,18 +204,30 @@ impl AdvertisementGuard {
         if self.unregistered {
             return Ok(());
         }
-        let proxy = zbus::Proxy::new(&self.conn, BLUEZ, ADAPTER, ADV_MANAGER_IFACE).await?;
-        let path = ObjectPath::try_from(ADV_PATH)?;
-        let r: Result<(), zbus::Error> = proxy
-            .call("UnregisterAdvertisement", &(path,))
-            .await;
-        self.unregistered = true;
-        match r {
+        let proxy = match zbus::Proxy::new(&self.conn, BLUEZ, ADAPTER, ADV_MANAGER_IFACE).await {
+            Ok(proxy) => proxy,
+            Err(e) => {
+                warn!("[ADV] 注销广播失败：连接 LEAdvertisingManager1 失败: {e}");
+                return Err(e.into());
+            }
+        };
+        let path = match ObjectPath::try_from(ADV_PATH) {
+            Ok(path) => path,
+            Err(e) => {
+                warn!("[ADV] 注销广播失败：无效对象路径: {e}");
+                return Err(e.into());
+            }
+        };
+        match proxy.call::<_, _, ()>("UnregisterAdvertisement", &(path,)).await {
             Ok(()) => {
+                self.unregistered = true;
                 info!("广播已注销，实例已释放");
                 Ok(())
             }
-            Err(e) => Err(anyhow!("UnregisterAdvertisement 失败: {e}")),
+            Err(e) => {
+                warn!("[ADV] 注销广播失败: {e}");
+                Err(anyhow!("UnregisterAdvertisement 失败: {e}"))
+            }
         }
     }
 

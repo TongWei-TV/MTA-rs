@@ -25,6 +25,18 @@ fn has_opt(opts: &Opts, key: &str) -> bool {
     opts.contains_key(key)
 }
 
+/// 解析优雅关闭超时：0 或 none 表示不超时（None），其余为非负秒数。
+fn parse_shutdown_timeout(value: &str) -> Result<Option<u64>> {
+    let v = value.trim();
+    if v.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    let secs: u64 = v
+        .parse()
+        .map_err(|_| anyhow!("关闭超时必须是秒数（0 = 不超时）"))?;
+    Ok((secs > 0).then_some(secs))
+}
+
 /// 交互提示用醒目样式：青色边框 + 粗体文件名。
 /// 用 ANSI 转义序列；若输出被重定向（非 tty）仍可用，终端会渲染。
 fn prompt_box(lines: &[String]) {
@@ -149,6 +161,7 @@ pub fn receive(opts: &Opts) -> Result<()> {
     if has_opt(opts, "encrypt") {
         cfg.encrypt_receive = true;
     }
+    // CLI 不提供优雅关闭：Ctrl-C 统一走后端的立即清理路径。
     config::ensure_download_dir(&cfg);
 
     // 把配置里的声明品牌传给广播层：主广播 ServiceData UUID 低字节 = adv_brand。
@@ -185,11 +198,11 @@ pub fn receive(opts: &Opts) -> Result<()> {
 
     let ctrlc_tx = cmd_tx.clone();
     ctrlc::set_handler(move || {
-        let _ = ctrlc_tx.try_send(Command::Shutdown);
+        let _ = ctrlc_tx.try_send(Command::ForceShutdown);
     })?;
 
     println!("=== mta-rs 接收端（配置 {}）===", cfg_path.display());
-    println!("启动广播 + GATT，常驻待机（无超时）；输入 y/n 决定是否接收某次传输，q 退出。");
+    println!("启动广播 + GATT，常驻待机（无超时）；输入 y/n 决定是否接收某次传输，q 退出；Ctrl-C 立即断开发送端并清理。");
 
     loop {
         match events_rx.recv_blocking() {
@@ -459,6 +472,12 @@ pub fn config(args: &[String]) -> Result<()> {
             println!("adv_brand        = 0x{:02x} ({})", c.adv_brand,
                 mta_rs_core::brand::brand_name(c.adv_brand));
             println!("log_level        = {}", c.log_level);
+            println!(
+                "shutdown_timeout_secs = {}",
+                c.shutdown_timeout_secs
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "none".into())
+            );
         }
         "get" => {
             let key = rest.first().ok_or_else(|| anyhow!("config get 需要键名"))?;
@@ -472,6 +491,10 @@ pub fn config(args: &[String]) -> Result<()> {
                 "ap_p2p_emulation" => c.ap_p2p_emulation.to_string(),
                 "adv_brand" => format!("0x{:02x}", c.adv_brand),
                 "log_level" => c.log_level.to_string(),
+                "shutdown_timeout_secs" => c
+                    .shutdown_timeout_secs
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "none".into()),
                 _ => return Err(anyhow!("未知配置项: {key}")),
             };
             println!("{key} = {v}");
@@ -488,6 +511,18 @@ pub fn config(args: &[String]) -> Result<()> {
                     };
                     c.adv_brand = v;
                     println!("adv_brand = 0x{v:02x} ({})", mta_rs_core::brand::brand_name(v));
+                }
+                "shutdown_timeout_secs" => {
+                    let v = value.ok_or_else(|| {
+                        anyhow!("shutdown_timeout_secs 需要秒数（0 或 none = 不超时）")
+                    })?;
+                    let secs = parse_shutdown_timeout(&v)?;
+                    c.shutdown_timeout_secs = secs;
+                    println!(
+                        "shutdown_timeout_secs = {}",
+                        secs.map(|s| s.to_string())
+                            .unwrap_or_else(|| "none".into())
+                    );
                 }
                 "auto_accept" | "encrypt_receive" | "ap_p2p_emulation" => {
                     let v = value.ok_or_else(|| anyhow!("{key} 需要 true/false"))?;

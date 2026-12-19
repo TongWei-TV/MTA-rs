@@ -83,6 +83,41 @@ pub fn present(ui: &Rc<Ui>) {
     }
     group.add(&encrypt);
 
+    // 优雅关闭超时：传给后端的等待上限；0 表示不超时（后端默认不超时）。
+    let shutdown_timeout = adw::SpinRow::with_range(0.0, 86400.0, 1.0);
+    shutdown_timeout.set_title("优雅关闭超时");
+    shutdown_timeout.set_subtitle(
+        "退出时最多等待正在建链/传输的会话收尾的秒数；0 = 不超时",
+    );
+    shutdown_timeout.set_value(
+        ui.config
+            .borrow()
+            .shutdown_timeout_secs
+            .unwrap_or(0) as f64,
+    );
+    {
+        let ui = ui.clone();
+        shutdown_timeout.connect_value_notify(move |row| {
+            let secs = row.value().round() as u64;
+            let value = (secs > 0).then_some(secs);
+            if value == ui.config.borrow().shutdown_timeout_secs {
+                return;
+            }
+            ui.config.borrow_mut().shutdown_timeout_secs = value;
+            {
+                let cfg = ui.config.borrow();
+                if let Err(e) = crate::config::save(&cfg) {
+                    tracing::warn!("保存配置失败: {e}");
+                }
+            }
+            tracing::info!(
+                "[SETTINGS] 优雅关闭超时 = {}",
+                value.map(|s| format!("{s}s")).unwrap_or_else(|| "不超时".into())
+            );
+        });
+    }
+    group.add(&shutdown_timeout);
+
     let dir_row = adw::ActionRow::new();
     dir_row.set_title("保存位置");
     dir_row.set_subtitle(&ui.config.borrow().download_dir);

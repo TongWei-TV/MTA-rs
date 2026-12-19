@@ -1007,6 +1007,8 @@ pub async fn handle_p2p_with(payload: &[u8], out_dir: &Path, ctl: &SessionCtl) {
             task_id: info.id.clone(),
             reason: "连接手机热点失败（热点可能已关闭，或 NetworkManager 拒绝）".into(),
         });
+        // 连接失败也可能留下半激活的 mta-p2p，尤其是中途被中断时。
+        crate::wifi::disconnect_p2p().await;
         return;
     };
     info!("[PIPE] GO = {host}:{}，开始 WSS", info.port);

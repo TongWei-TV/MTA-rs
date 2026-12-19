@@ -49,12 +49,18 @@ async fn scan_ssids() -> String {
 }
 
 async fn run(cmd: &str, args: &[&str], timeout: Duration) -> std::io::Result<std::process::Output> {
-    let fut = Command::new(cmd)
+    let mut command = Command::new(cmd);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output();
+        .kill_on_drop(true);
+    // 放到独立进程组：终端 Ctrl-C 只通知本进程，由后端决定何时优雅关闭；
+    // 否则 nmcli 会被 SIGINT 直接杀掉，连接/注销做到一半，关闭流程也拿不到 WSS 状态。
+    #[cfg(unix)]
+    command.process_group(0);
+    let fut = command.output();
     match tokio::time::timeout(timeout, fut).await {
         Ok(r) => r,
         Err(_) => Err(std::io::Error::new(
@@ -314,6 +320,46 @@ fn go_host(ip: &str) -> String {
         (n >> 16) & 0xff,
         (n >> 8) & 0xff
     )
+}
+
+/// 启动检查用：返回当前处于活动状态的 `mta-p2p` 连接所在设备。
+///
+/// 只查询，不断开；用于发现上次退出遗留的 P2P 连接。没有活动连接时返回 `Ok(None)`。
+pub async fn p2p_active_device() -> std::io::Result<Option<String>> {
+    let out = run(
+        "nmcli",
+        &[
+            "-t",
+            "-f",
+            "NAME,DEVICE",
+            "connection",
+            "show",
+            "--active",
+        ],
+        Duration::from_secs(10),
+    )
+    .await?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(format!(
+            "nmcli 查询活动连接失败: {}",
+            short_err(&out)
+        )));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let Some((name, device)) = line.split_once(':') else {
+            continue;
+        };
+        if name == "mta-p2p" {
+            let device = device.trim();
+            return Ok(Some(if device.is_empty() {
+                "未知设备".to_string()
+            } else {
+                device.to_string()
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// 传输结束后断开 P2P 连接，恢复原来的网络。

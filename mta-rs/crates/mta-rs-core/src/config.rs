@@ -28,6 +28,9 @@ pub struct Config {
     /// 后台日志级别。
     #[serde(default)]
     pub log_level: LogLevel,
+    /// 优雅关闭时前端等待会话收尾的最长秒数；None 或 0 = 不超时（后端默认不超时）。
+    #[serde(default)]
+    pub shutdown_timeout_secs: Option<u64>,
 }
 
 /// 后台日志级别，持久化到配置。
@@ -83,6 +86,7 @@ impl Default for Config {
             ap_p2p_emulation: false,
             adv_brand: 0,
             log_level: LogLevel::Info,
+            shutdown_timeout_secs: None,
         }
     }
 }
@@ -90,6 +94,13 @@ impl Default for Config {
 impl Config {
     pub fn download_dir(&self) -> PathBuf {
         PathBuf::from(&self.download_dir)
+    }
+
+    /// 前端传给后端的优雅关闭等待上限；配置为 0/未配置时返回 None（不超时）。
+    pub fn shutdown_timeout(&self) -> Option<std::time::Duration> {
+        self.shutdown_timeout_secs
+            .filter(|secs| *secs > 0)
+            .map(std::time::Duration::from_secs)
     }
 }
 

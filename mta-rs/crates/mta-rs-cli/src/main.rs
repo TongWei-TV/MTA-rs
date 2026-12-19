@@ -17,7 +17,7 @@ fn print_help() {
     println!();
     println!("用法：");
     println!("  mta-rs [--dir <目录>] [--name <设备名>] [--auto-accept] [--encrypt]");
-    println!("                                   接收模式（默认，启动即待机，等价于 receive）");
+    println!("                                   接收模式（默认，启动即待机，等价于 receive；Ctrl-C 立即清理）");
     println!("  mta-rs receive [同上参数]          接收模式显式别名");
     println!("  mta-rs send <文件...> [--device <名字或地址>] [--ap-emulation]");
     println!("                                   发送文件（不带 --device 时交互式选机）");

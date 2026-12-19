@@ -396,7 +396,8 @@ impl Ui {
             detail: "重新配置蓝牙广播参数".into(),
             attention: false,
         });
-        let _ = self.cmd_tx.borrow().try_send(Command::Shutdown);
+        let timeout = self.config.borrow().shutdown_timeout();
+        let _ = self.cmd_tx.borrow().try_send(Command::Shutdown { timeout });
 
         let ui = self.clone();
         glib::timeout_add_seconds_local_once(2, move || {
@@ -978,21 +979,32 @@ impl Ui {
         });
     }
 
+    /// 立即清理发送端 BLE 并停止后端（供 GUI 按需调用）；
+    /// 正常退出仍使用 [`Self::quit`] 的优雅关闭。
+    pub fn force_shutdown(&self) {
+        let _ = self.cmd_tx.borrow().try_send(Command::ForceShutdown);
+    }
+
     pub fn quit(self: &Rc<Self>) {
         if self.quitting.get() {
             return;
         }
         self.quitting.set(true);
-        let _ = self.cmd_tx.borrow().try_send(Command::Shutdown);
+        let timeout = self.config.borrow().shutdown_timeout();
+        let _ = self.cmd_tx.borrow().try_send(Command::Shutdown { timeout });
         if !self.service_alive.get() {
             self.app.quit();
             return;
         }
-        // 等 BlueZ 注销期间给个兜底，避免卡住退不出去
-        let app = self.app.clone();
-        glib::timeout_add_seconds_local_once(4, move || {
-            app.quit();
-        });
+        // 等后端完成优雅关闭（发 type=3、注销广播/GATT）。有配置超时时，
+        // 前端在其后多留 3s 兜底；未配置/0 表示不超时，不设前端兜底。
+        if let Some(timeout) = timeout {
+            let app = self.app.clone();
+            let fallback = timeout + Duration::from_secs(3);
+            glib::timeout_add_seconds_local_once(fallback.as_secs() as u32, move || {
+                app.quit();
+            });
+        }
     }
 }
 

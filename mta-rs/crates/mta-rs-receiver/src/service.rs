@@ -7,22 +7,31 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_channel::{Receiver, Sender};
 use futures_util::StreamExt;
 use tokio::sync::oneshot;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{info, warn};
 use zbus::fdo::{PropertiesChangedArgs, PropertiesProxy};
+use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
+use mta_rs_io::advertising::AdvertisementGuard;
 use mta_rs_io::events::{AskFn, SessionCtl, SessionEvent};
+use mta_rs_io::gatt::{GattGuard, PeerMac};
 use mta_rs_io::{
     cleanup_stale, ensure_connectable, register_advertisement, register_gatt, AdvProfile,
 };
 
 /// 用户在通知里不理会时，超过这个时间按拒绝处理。
 pub const ASK_TIMEOUT: Duration = Duration::from_secs(120);
+
+// 优雅关闭不设后端默认超时：等待上限由发送 [`Command::Shutdown`] 的前端传入，
+// `None` 表示一直等会话按协议收尾。前端负责提供它自己的配置/兜底。
+// CLI Ctrl-C 发送 [`Command::ForceShutdown`]，走立即断开发送端 BLE 的清理路径；
+// 优雅关闭只留给 GUI（也可以由 GUI 显式选择立即清理）。
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -78,7 +87,13 @@ pub enum Command {
     SetAutoAccept(bool),
     SetDownloadDir(PathBuf),
     SetDeviceName(String),
-    Shutdown,
+    /// 请求优雅关闭：后端负责取消进行中的会话、等待协议状态帧发出并注销资源。
+    /// `timeout` 是前端指定的最长等待时间；`None` 表示后端不设超时，一直等待。
+    /// CLI/GUI 只需发送本命令并等待 [`Event::Stopped`]，不要自行断 P2P 或拼 status 帧。
+    Shutdown { timeout: Option<Duration> },
+    /// 立即关闭（CLI Ctrl-C 测试路径）：不发 WSS 状态帧、不做优雅等待，
+    /// 直接断开已识别的发送端 BLE 连接并清理 P2P/广播/GATT。
+    ForceShutdown,
 }
 
 /// 进程内启动服务（独立线程 + tokio runtime）。返回线程句柄。
@@ -143,24 +158,7 @@ pub async fn run(
     tokio::spawn(watch_logind_shutdown(conn.clone(), shutdown_tx));
 
     wait_bluetooth(&conn, &events).await?;
-
-    if let Some(n) = advertising_instances(&conn).await {
-        if n > 0 {
-            warn!("[BLE] 启动前检测到 {n} 个广播实例，尝试清理本应用的残留…");
-            // 只注销我们自己的对象路径（上一实例注册的同一路径），不碰别的应用。
-            cleanup_stale(&conn).await;
-            if let Some(after) = advertising_instances(&conn).await {
-                if after > 0 {
-                    warn!(
-                        "[BLE] 清理后仍有 {after} 个广播实例（属于其他应用或未清理成功）；\
-                         若注册失败，请在系统设置里关闭再打开蓝牙"
-                    );
-                } else {
-                    info!("[BLE] 残留广播已清理，ActiveInstances = 0");
-                }
-            }
-        }
-    }
+    inspect_startup_residuals(&conn).await;
 
     let mut device_name = mta_rs_io::truncate_device_name(
         &if config.device_name.trim().is_empty() {
@@ -173,7 +171,8 @@ pub async fn run(
     info!("[SVC] 广播构造：{}", profile.name());
 
     info!("[SVC] 注册 GATT…");
-    let (gatt, mut p2p_rx) = register_gatt(&conn, &address, config.encrypt_receive).await?;
+    let (gatt, mut p2p_rx, peer_mac) =
+        register_gatt(&conn, &address, config.encrypt_receive).await?;
     info!("[SVC] 注册广播…");
     // 广播注册失败常见于控制器广播状态卡死。不自动重启适配器
     // （会断开用户的耳机/键鼠），而是提示用户手动关开蓝牙，同时后台重试。
@@ -199,7 +198,9 @@ pub async fn run(
                     }
                     cmd = commands.recv() => {
                         match cmd {
-                            Ok(Command::Shutdown) | Err(_) => return Ok(()),
+                            Ok(Command::Shutdown { .. })
+                            | Ok(Command::ForceShutdown)
+                            | Err(_) => return Ok(()),
                             Ok(Command::SetDeviceName(raw)) => {
                                 device_name = mta_rs_io::truncate_device_name(
                                     &if raw.trim().is_empty() {
@@ -241,6 +242,9 @@ pub async fn run(
     let out_dir = Arc::new(Mutex::new(config.download_dir.clone()));
     // 进度通知"取消传输"按钮 → Command::CancelTransfer → 置位 → wss 下载循环读取
     let cancel_flag = Arc::new(AtomicBool::new(false));
+    let mut p2p_tasks = JoinSet::new();
+    let mut shutdown_timeout: Option<Duration> = None;
+    let mut force_shutdown = false;
 
     // 会话事件 → UI 事件
     let (session_tx, session_rx) = async_channel::unbounded::<SessionEvent>();
@@ -264,6 +268,7 @@ pub async fn run(
                 info!("[SVC] 系统关机，停止接收服务");
                 break Ok(());
             }
+            Some(_) = p2p_tasks.join_next() => {}
             _ = tick.tick() => {
                 let n = advertising_instances(&conn).await;
                 let _ = events.send(Event::Ble { instances: n }).await;
@@ -285,7 +290,16 @@ pub async fn run(
             }
             cmd = commands.recv() => {
                 match cmd {
-                    Ok(Command::Shutdown) | Err(_) => break Ok(()),
+                    Ok(Command::Shutdown { timeout }) => {
+                        shutdown_timeout = timeout;
+                        break Ok(());
+                    }
+                    Ok(Command::ForceShutdown) => {
+                        info!("[SVC] 收到立即关闭请求：直接断开发送端 BLE 并清理（不走优雅关闭）");
+                        force_shutdown = true;
+                        break Ok(());
+                    }
+                    Err(_) => break Ok(()),
                     Ok(Command::Decide { task_id, accept }) => hub.decide(&task_id, accept),
                     Ok(Command::CancelTransfer { task_id }) => {
                         info!("[SVC] 用户取消接收 {task_id}");
@@ -330,7 +344,7 @@ pub async fn run(
                             },
                             cancel_flag.clone(),
                         );
-                        tokio::spawn(async move {
+                        p2p_tasks.spawn(async move {
                             mta_rs_io::wss::handle_p2p_with(&bytes, &dir, &ctl).await;
                         });
                     }
@@ -340,13 +354,301 @@ pub async fn run(
         }
     };
 
+    let had_p2p = !p2p_tasks.is_empty();
+    if force_shutdown {
+        force_cleanup(
+            &cancel_flag,
+            &peer_mac,
+            &mut p2p_tasks,
+            &watcher,
+            &mut adv,
+            &gatt,
+            had_p2p,
+        )
+        .await;
+    } else {
+        if had_p2p {
+            match shutdown_timeout {
+                Some(timeout) => info!(
+                    "[SVC] 收到关闭请求：{} 个会话正在建链/传输，最多等待 {}s 让其按协议收尾…",
+                    p2p_tasks.len(),
+                    timeout.as_secs()
+                ),
+                None => info!(
+                    "[SVC] 收到关闭请求：{} 个会话正在建链/传输，不设超时，等待其按协议收尾…",
+                    p2p_tasks.len()
+                ),
+            }
+        } else {
+            info!("[SVC] 收到关闭请求：当前无进行中的传输会话");
+        }
+
+        // 优雅关闭属于后端职责：GUI/显式优雅关闭只发送 Command::Shutdown，不自己断 P2P
+        // 或拼 type=3。这里先让会话走正常取消路径，等它们把状态帧发出去。
+        cancel_flag.store(true, Ordering::SeqCst);
+        hub.reject_all();
+        if had_p2p {
+            if let Some(timeout) = shutdown_timeout {
+                let deadline = Instant::now() + timeout;
+                while !p2p_tasks.is_empty() {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(remaining, p2p_tasks.join_next()).await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(_) => break,
+                    }
+                }
+            } else {
+                while p2p_tasks.join_next().await.is_some() {}
+            }
+            if p2p_tasks.is_empty() {
+                info!("[SVC] 所有会话已按协议取消并结束");
+            } else {
+                warn!(
+                    "[SVC] 优雅关闭等待超时，仍有 {} 个会话未结束（可能仍在 P2P 建链或尚未完成 WSS 握手），强制中止",
+                    p2p_tasks.len()
+                );
+            }
+        }
+        stop_p2p_tasks(&mut p2p_tasks).await;
+        cleanup_runtime(&watcher, &mut adv, &gatt, had_p2p).await;
+    }
+    result
+}
+
+#[derive(Debug, Clone)]
+struct BleConnectionInfo {
+    address: String,
+    name: String,
+}
+
+/// 启动时检查残留状态：广播槽位、仍占用的 BLE 会话（发送端 `_ble_session`/`ble_dev`）、
+/// 以及上次异常退出留下的 `mta-p2p` 连接。
+///
+/// 清理策略：
+/// - 广播只清理本应用自己的对象路径；
+/// - P2P 仅在没有 BLE 设备连接时自动断开；有 BLE 连接时可能是另一个进行中的会话，
+///   只提示不自动清理；
+/// - BLE 连接不自动断开（可能属于耳机/键盘等其他蓝牙设备），只列出并提示手动处理。
+async fn inspect_startup_residuals(conn: &zbus::Connection) {
+    let power = adapter_power_state(conn).await;
+    let adv_instances = advertising_instances(conn).await;
+    let ble_connections = bluez_connected_devices(conn).await;
+    let p2p_result = mta_rs_io::wifi::p2p_active_device().await;
+    if let Err(e) = &p2p_result {
+        warn!("[SVC] 查询 mta-p2p 活动状态失败: {e}");
+    }
+    let p2p_label = match &p2p_result {
+        Ok(Some(device)) => device.as_str(),
+        Ok(None) => "无",
+        Err(_) => "查询失败",
+    };
+
+    info!(
+        "[SVC] 启动残留检查：PowerState={power:?}，ActiveInstances={adv_instances:?}，P2P={p2p_label}"
+    );
+
+    match &ble_connections {
+        Some(list) if list.is_empty() => {
+            info!("[SVC] BLE 会话/设备：未检测到仍连接的蓝牙设备（无残留 _ble_session / ble_dev）");
+        }
+        Some(list) => {
+            let detail = list
+                .iter()
+                .map(|d| format!("{}（{}）", d.address, d.name))
+                .collect::<Vec<_>>()
+                .join("，");
+            warn!(
+                "[SVC] BLE 会话/设备：检测到 {} 个仍连接的蓝牙设备（可能是上次发送残留的 _ble_session / ble_dev）：{detail}",
+                list.len()
+            );
+            warn!(
+                "[SVC] 不会自动断开蓝牙连接（可能是耳机/键盘等其他设备）；若确认是残留，\
+                 请执行 bluetoothctl disconnect <MAC> 或关闭再打开蓝牙"
+            );
+        }
+        None => warn!(
+            "[SVC] BLE 会话/设备：读取 BlueZ 已连接设备失败，无法确认残留 _ble_session / ble_dev"
+        ),
+    }
+
+    if let Some(n) = adv_instances {
+        if n > 0 {
+            warn!("[BLE] 启动前检测到 {n} 个广播实例，尝试清理本应用的残留…");
+            // 只注销我们自己的对象路径（上一实例注册的同一路径），不碰别的应用。
+            cleanup_stale(conn).await;
+            match advertising_instances(conn).await {
+                Some(0) => info!("[BLE] 残留广播已清理，ActiveInstances = 0"),
+                Some(after) => warn!(
+                    "[BLE] 清理后仍有 {after} 个广播实例（属于其他应用或未清理成功）；\
+                     若注册失败，请在系统设置里关闭再打开蓝牙"
+                ),
+                None => warn!("[BLE] 清理后读不到 ActiveInstances，无法确认广播槽位是否释放"),
+            }
+        }
+    }
+
+    if let Ok(Some(device)) = &p2p_result {
+        match &ble_connections {
+            Some(list) if list.is_empty() => {
+                warn!(
+                    "[SVC] 检测到残留 P2P 连接 mta-p2p（设备 {device}），且没有 BLE 会话占用，自动清理…"
+                );
+                mta_rs_io::wifi::disconnect_p2p().await;
+            }
+            Some(_) => warn!(
+                "[SVC] 检测到 P2P 连接 mta-p2p（设备 {device}）且仍有 BLE 连接，可能属于另一个进行中的会话；\
+                 不自动清理，需要时请执行 nmcli connection down mta-p2p"
+            ),
+            None => warn!(
+                "[SVC] 检测到 P2P 连接 mta-p2p（设备 {device}），但无法确认 BLE 连接状态；\
+                 不自动清理，需要时请执行 nmcli connection down mta-p2p"
+            ),
+        }
+    }
+}
+
+async fn stop_p2p_tasks(p2p_tasks: &mut JoinSet<()>) {
+    if p2p_tasks.is_empty() {
+        return;
+    }
+    p2p_tasks.abort_all();
+    while p2p_tasks.join_next().await.is_some() {}
+}
+
+/// 注销广播/GATT、断开 mta-p2p，并给 BlueZ 留一点释放时间。
+async fn cleanup_runtime(
+    watcher: &JoinHandle<()>,
+    adv: &mut AdvertisementGuard,
+    gatt: &GattGuard,
+    had_p2p: bool,
+) {
     watcher.abort();
 
     info!("撤销广播与 GATT…");
     adv.unregister().await.ok();
     gatt.unregister().await.ok();
+    if had_p2p {
+        mta_rs_io::wifi::disconnect_p2p().await;
+    }
     tokio::time::sleep(Duration::from_millis(300)).await;
-    result
+}
+
+/// 立即清理路径（CLI Ctrl-C / GUI 需要时也可发送 `Command::ForceShutdown`）：
+/// 不走 WSS 状态帧或优雅等待，先断开发送端 BLE，再中止会话并清理资源。
+async fn force_cleanup(
+    cancel_flag: &Arc<AtomicBool>,
+    peer_mac: &PeerMac,
+    p2p_tasks: &mut JoinSet<()>,
+    watcher: &JoinHandle<()>,
+    adv: &mut AdvertisementGuard,
+    gatt: &GattGuard,
+    had_p2p: bool,
+) {
+    info!(
+        "[SVC] 立即关闭：{} 个会话将被中止；先断开发送端 BLE 连接…",
+        p2p_tasks.len()
+    );
+    cancel_flag.store(true, Ordering::SeqCst);
+    disconnect_ble_peer(peer_mac).await;
+    stop_p2p_tasks(p2p_tasks).await;
+    cleanup_runtime(watcher, adv, gatt, had_p2p).await;
+}
+
+async fn disconnect_ble_peer(peer_mac: &mta_rs_io::gatt::PeerMac) {
+    let mac = peer_mac.lock().ok().and_then(|g| g.clone());
+    let Some(mac) = mac else {
+        warn!(
+            "[SVC] 尚未识别发送端 BLE MAC（未收到 GATT 读/写），跳过 bluetoothctl disconnect"
+        );
+        return;
+    };
+    info!("[SVC] 断开发送端 BLE 连接: bluetoothctl disconnect {mac}");
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new("bluetoothctl")
+            .arg("disconnect")
+            .arg(&mac)
+            .output(),
+    )
+    .await;
+    match output {
+        Ok(Ok(out)) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if out.status.success() {
+                info!(
+                    "[SVC] bluetoothctl disconnect {mac} 完成 stdout={:?} stderr={:?}",
+                    stdout.trim(),
+                    stderr.trim()
+                );
+            } else {
+                warn!(
+                    "[SVC] bluetoothctl disconnect {mac} 失败 status={:?} stdout={:?} stderr={:?}",
+                    out.status,
+                    stdout.trim(),
+                    stderr.trim()
+                );
+            }
+        }
+        Ok(Err(e)) => warn!("[SVC] 执行 bluetoothctl disconnect {mac} 失败: {e}"),
+        Err(_) => warn!("[SVC] bluetoothctl disconnect {mac} 超时"),
+    }
+}
+
+async fn bluez_connected_devices(conn: &zbus::Connection) -> Option<Vec<BleConnectionInfo>> {
+    let proxy = match zbus::Proxy::new(
+        conn,
+        "org.bluez",
+        "/",
+        "org.freedesktop.DBus.ObjectManager",
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("[SVC] 读取 BlueZ 设备列表失败: {e}");
+            return None;
+        }
+    };
+    let objects: HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>> =
+        match proxy.call("GetManagedObjects", &()).await {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("[SVC] BlueZ GetManagedObjects 失败: {e}");
+                return None;
+            }
+        };
+
+    let mut out = Vec::new();
+    for (_path, interfaces) in objects {
+        let Some(dev) = interfaces.get("org.bluez.Device1") else {
+            continue;
+        };
+        let connected = dev
+            .get("Connected")
+            .and_then(|v| bool::try_from(v.clone()).ok())
+            .unwrap_or(false);
+        if !connected {
+            continue;
+        }
+        let address = dev
+            .get("Address")
+            .and_then(|v| String::try_from(v.clone()).ok())
+            .unwrap_or_else(|| "(未知地址)".to_string());
+        let name = dev
+            .get("Alias")
+            .or_else(|| dev.get("Name"))
+            .and_then(|v| String::try_from(v.clone()).ok())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "(无名称)".to_string());
+        out.push(BleConnectionInfo { address, name });
+    }
+    out.sort_by(|a, b| a.address.cmp(&b.address));
+    Some(out)
 }
 
 /// 等蓝牙可用；GNOME 快捷设置关闭蓝牙会留下 rfkill soft block，
@@ -582,6 +884,7 @@ async fn emit_current_state(conn: &zbus::Connection, events: &Sender<Event>) -> 
 #[derive(Default)]
 struct DecisionHub {
     waiters: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    shutting_down: AtomicBool,
 }
 
 impl DecisionHub {
@@ -596,12 +899,32 @@ impl DecisionHub {
         }
     }
 
+    /// 关闭时把所有等待中的决定按“拒绝”释放，并阻止之后新到的请求再进入等待。
+    fn reject_all(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let pending = {
+            let mut waiters = self.waiters.lock().expect("decision hub");
+            std::mem::take(&mut *waiters)
+        };
+        for (_, tx) in pending {
+            let _ = tx.send(false);
+        }
+    }
+
     async fn ask(self: Arc<Self>, task_id: String) -> bool {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return false;
+        }
         let (tx, rx) = oneshot::channel();
         self.waiters
             .lock()
             .expect("decision hub")
             .insert(task_id.clone(), tx);
+        // 与 reject_all() 赛跑：若插入后恰好进入关闭，直接按拒绝处理。
+        if self.shutting_down.load(Ordering::SeqCst) {
+            self.waiters.lock().expect("decision hub").remove(&task_id);
+            return false;
+        }
         match tokio::time::timeout(ASK_TIMEOUT, rx).await {
             Ok(Ok(accept)) => accept,
             _ => {

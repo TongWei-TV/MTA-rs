@@ -48,6 +48,51 @@ where
 /// None = 未开启加密接收（明文模式）。
 pub type SessionSecret = Arc<Mutex<Option<p256::ecdh::EphemeralSecret>>>;
 
+/// 从 BlueZ GATT 读/写 options 的 `device` 对象路径中解析出的发送端 BLE MAC。
+/// 路径形如 `/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF`。
+pub type PeerMac = Arc<Mutex<Option<String>>>;
+
+fn peer_mac_from_options(options: &HashMap<String, OwnedValue>) -> Option<String> {
+    let value = options.get("device")?;
+    let path = OwnedObjectPath::try_from(value.clone()).ok()?;
+    let node = path.as_str().rsplit('/').next()?;
+    let tail = node.strip_prefix("dev_")?;
+    let octets: Vec<&str> = tail.split('_').collect();
+    if octets.len() != 6
+        || octets
+            .iter()
+            .any(|o| o.len() != 2 || !o.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    Some(
+        octets
+            .iter()
+            .map(|o| o.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(":"),
+    )
+}
+
+fn remember_peer(peer_mac: &PeerMac, options: &HashMap<String, OwnedValue>) {
+    let Some(mac) = peer_mac_from_options(options) else {
+        return;
+    };
+    let changed = match peer_mac.lock() {
+        Ok(mut guard) => {
+            let changed = guard.as_deref() != Some(mac.as_str());
+            if changed {
+                *guard = Some(mac.clone());
+            }
+            changed
+        }
+        Err(_) => false,
+    };
+    if changed {
+        info!("[GATT] 已识别发送端 BLE MAC: {mac}");
+    }
+}
+
 /// DeviceInfo：默认明文（无 `key`）；开启加密接收时附带本端临时公钥 `key`。
 fn device_info_json(local_mac: &str, encrypt_receive: bool, secret: &SessionSecret) -> Vec<u8> {
     let payload = if encrypt_receive {
@@ -68,6 +113,7 @@ pub struct StatusCharacteristic {
     pub local_mac: String,
     pub encrypt_receive: bool,
     pub secret: SessionSecret,
+    pub peer_mac: PeerMac,
 }
 
 #[zbus::interface(name = "org.bluez.GattCharacteristic1")]
@@ -88,7 +134,8 @@ impl StatusCharacteristic {
     }
 
     #[zbus(name = "ReadValue")]
-    fn read_value(&self, _options: HashMap<String, OwnedValue>) -> Vec<u8> {
+    fn read_value(&self, options: HashMap<String, OwnedValue>) -> Vec<u8> {
+        remember_peer(&self.peer_mac, &options);
         device_info_json(&self.local_mac, self.encrypt_receive, &self.secret)
     }
 }
@@ -98,6 +145,7 @@ pub struct P2pCharacteristic {
     pub tx: UnboundedSender<Vec<u8>>,
     /// 加密接收时用于解密的会话私钥（与 StatusCharacteristic 共享）。
     pub secret: SessionSecret,
+    pub peer_mac: PeerMac,
 }
 
 #[zbus::interface(name = "org.bluez.GattCharacteristic1")]
@@ -119,6 +167,7 @@ impl P2pCharacteristic {
 
     #[zbus(name = "WriteValue")]
     fn write_value(&self, value: Vec<u8>, options: HashMap<String, OwnedValue>) {
+        remember_peer(&self.peer_mac, &options);
         // ===== [CAP] 采集点：CHAR_P2P 原始写入 =====
         // 这是手机下发的 P2pInfo，可能带前导字节、可能是密文、可能含未知字段。
         info!(
@@ -232,9 +281,14 @@ pub async fn register_gatt(
     conn: &zbus::Connection,
     local_mac: &str,
     encrypt_receive: bool,
-) -> Result<(GattGuard, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>)> {
+) -> Result<(
+    GattGuard,
+    tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    PeerMac,
+)> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let secret: SessionSecret = Arc::new(Mutex::new(None));
+    let peer_mac: PeerMac = Arc::new(Mutex::new(None));
 
     // 1. 导出各对象
     let server = conn.object_server();
@@ -253,12 +307,20 @@ pub async fn register_gatt(
                 local_mac: local_mac.to_string(),
                 encrypt_receive,
                 secret: secret.clone(),
+                peer_mac: peer_mac.clone(),
             },
         )
         .await
         .context("导出 CHAR_STATUS 失败")?;
     server
-        .at(path(CHAR_P2P_PATH), P2pCharacteristic { tx, secret })
+        .at(
+            path(CHAR_P2P_PATH),
+            P2pCharacteristic {
+                tx,
+                secret,
+                peer_mac: peer_mac.clone(),
+            },
+        )
         .await
         .context("导出 CHAR_P2P 失败")?;
 
@@ -286,6 +348,7 @@ pub async fn register_gatt(
             conn: conn.clone(),
         },
         rx,
+        peer_mac,
     ))
 }
 
