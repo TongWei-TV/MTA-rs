@@ -2,10 +2,10 @@
 //!
 //! 流程（与 mtapy 上游序列图一致）：
 //! 1. 本机生成自签证书，监听随机端口；
-//! 2. 手机连上 P2P 热点后连 `wss://<本机IP>:<port>/websocket`；
+//! 2. 接收端连上 P2P 热点后连 `wss://<本机IP>:<port>/websocket`；
 //! 3. 本机主动发 `action:0:versionNegotiation`、`action:1:sendRequest`；
-//! 4. 手机 ACK 后发 `GET /download?taskId=X`，本机流式回 ZIP_STORED；
-//! 5. 手机发 `action:<n>:status`，本机回 ACK 并结束会话。
+//! 4. 接收端 ACK 后发 `GET /download?taskId=X`，本机流式回 ZIP_STORED；
+//! 5. 接收端发 `action:<n>:status`，本机回 ACK 并结束会话。
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -36,7 +36,7 @@ pub struct SenderConfig {
     pub sender_name: String,
     /// 监听地址（P2P GO 的本机 IP），如 `192.168.137.1`；`0.0.0.0` 表示全部。
     pub bind: String,
-    /// 监听端口（必须和写进 P2pInfo 给手机的端口一致）。
+    /// 监听端口（必须和写进 P2pInfo 给接收端的端口一致）。
     pub port: u16,
     /// 用户取消发送：置位后先发 `status type=3 reason="user refuse"`，确认写出再收尾。
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -91,7 +91,7 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-/// ZIP 通用标志位 bit 11：文件名为 UTF-8。手机端解压库严格按此位选字符集，
+/// ZIP 通用标志位 bit 11：文件名为 UTF-8。接收端端解压库严格按此位选字符集，
 /// 不置位时中文名会被按 CP437/GBK 解码成乱码（真机自发 ZIP 的 flags=0x0808 亦含此位）。
 const ZIP_FLAG_UTF8: u16 = 0x0800;
 
@@ -185,7 +185,7 @@ async fn read_http_request(stream: &mut TlsStream) -> Result<String> {
 type TlsStream = tokio_rustls::server::TlsStream<TcpStream>;
 
 async fn ws_handshake(stream: &mut TlsStream, request: &str) -> Result<()> {
-    // HTTP 头大小写不敏感：手机实际发的是小写 sec-websocket-key。
+    // HTTP 头大小写不敏感：接收端实际发的是小写 sec-websocket-key。
     let key = request
         .lines()
         .find_map(|line| {
@@ -198,7 +198,7 @@ async fn ws_handshake(stream: &mut TlsStream, request: &str) -> Result<()> {
             }
         })
         .ok_or_else(|| anyhow!("缺少 Sec-WebSocket-Key"))?;
-    // RFC6455 规定 accept = base64(sha1(key + GUID))，手机端多数不校验，
+    // RFC6455 规定 accept = base64(sha1(key + GUID))，接收端端多数不校验，
     // 但正确实现更稳。这里用固定 GUID 计算。
     let accept = ws_accept(&key);
     let response = format!(
@@ -230,7 +230,7 @@ async fn serve_download(
 ) -> Result<()> {
     let total = zip_data.len();
     // 与真机发送端一致：chunked + application/octet-stream。
-    // 手机接收端按这个格式解析下载体，Content-Length + application/zip 会被判失败。
+    // 接收端接收端按这个格式解析下载体，Content-Length + application/zip 会被判失败。
     let header =
         "HTTP/1.1 200 OK\r\n\
          content-length: 0\r\n\
@@ -292,7 +292,7 @@ fn emit_outcome(events: &async_channel::Sender<SenderEvent>, outcome: SessionOut
 
 /// 预先准备好的发送服务：ZIP 已打包、端口已监听、TLS 已就绪。
 ///
-/// 拆出来的原因：手机拿到 P2pInfo 后可能**立刻**连接，服务必须已经处于监听状态。
+/// 拆出来的原因：接收端拿到 P2pInfo 后可能**立刻**连接，服务必须已经处于监听状态。
 /// 打包大文件（`zip_store`）耗时不可忽略，所以要在写凭据之前把服务准备好。
 pub struct PreparedSession {
     listener: TcpListener,
@@ -311,14 +311,14 @@ impl PreparedSession {
 /// 打包 + 监听 + 准备 TLS，但不开始等待连接。
 pub async fn prepare_session(config: &SenderConfig) -> Result<PreparedSession> {
     let zip_data = Arc::new(zip_store(&config.files)?);
-    // 监听所有接口，避免手机连到热点后拿到 10.42.0.x 地址却连不上绑定在单一 IP 的端口。
+    // 监听所有接口，避免接收端连到热点后拿到 10.42.0.x 地址却连不上绑定在单一 IP 的端口。
     let listener = TcpListener::bind(format!("0.0.0.0:{}", config.port))
         .await
         .context(format!("监听 P2P 端口 0.0.0.0:{} 失败", config.port))?;
     let port = listener.local_addr()?.port();
     let acceptor = Arc::new(TlsAcceptor::from(Arc::new(tls_config()?)));
     info!(
-        "[SEND] 已监听 0.0.0.0:{}（P2P 网卡 {}），等待手机连接",
+        "[SEND] 已监听 0.0.0.0:{}（P2P 网卡 {}），等待接收端连接",
         port, config.bind
     );
     Ok(PreparedSession {
@@ -344,13 +344,13 @@ pub async fn run_session(
     let _ = events.try_send(SenderEvent::Started { port });
     // WS 任务通过这个通道回报最终结果；监听循环据此结束，而不是傻等 180s。
     let (done_tx, done_rx) = async_channel::bounded::<SessionOutcome>(4);
-    // 下载任务完成信号：手机可能收完文件但不回 status，不能死等 180s。
+    // 下载任务完成信号：接收端可能收完文件但不回 status，不能死等 180s。
     let (dl_tx, dl_rx) = async_channel::bounded::<()>(1);
     let ws_active = Arc::new(AtomicBool::new(false));
     // 等待首连接的超时：一旦 WS 建立，后续由 handle_ws 自己管理超时和取消。
     let accept_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
     // 每 5s 记录一次 GO 接口的关联设备数（仅 WS 握手前），
-    // 区分「手机没连热点」还是「连上了没 DHCP/TCP」。
+    // 区分「接收端没连热点」还是「连上了没 DHCP/TCP」。
     let mut next_station_report = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut download_done_at: Option<tokio::time::Instant> = None;
     let final_outcome: Option<SessionOutcome>;
@@ -362,7 +362,7 @@ pub async fn run_session(
             final_outcome = Some(SessionOutcome::Cancelled);
             break;
         }
-        // 下载完成但手机没回 status：给 500ms 宽限，之后按成功收尾。
+        // 下载完成但接收端没回 status：给 500ms 宽限，之后按成功收尾。
         if let Some(at) = download_done_at {
             if at.elapsed() >= std::time::Duration::from_millis(500) {
                 final_outcome = Some(SessionOutcome::Completed);
@@ -373,7 +373,7 @@ pub async fn run_session(
             && !ws_active.load(std::sync::atomic::Ordering::SeqCst)
         {
             final_outcome = Some(SessionOutcome::Failed(
-                "等待手机连接超时：手机需连上热点后由互传 App 连接本机 WSS，\
+                "等待接收端连接超时：接收端需连上热点后由互传 App 连接本机 WSS，\
                  手动连 WiFi 不会自动触发（请确认互传 App 处于接收界面）"
                     .into(),
             ));
@@ -390,7 +390,7 @@ pub async fn run_session(
             }
             _ = dl_rx.recv() => {
                 download_done_at = Some(tokio::time::Instant::now());
-                info!("[SEND] 下载完成，等待手机 status（最多 500ms）");
+                info!("[SEND] 下载完成，等待接收端 status（最多 500ms）");
             }
             accepted = listener.accept() => {
                 let (tcp, peer) = match accepted {
@@ -422,8 +422,8 @@ pub async fn run_session(
                             return;
                         }
                     };
-                    // ===== [CAP] 采集点：本机收到的 HTTP 请求头（手机 WS 握手 / 下载请求）=====
-                    info!("[CAP][SEND-HTTP-RECV] 手机发来请求头:\n{}", request);
+                    // ===== [CAP] 采集点：本机收到的 HTTP 请求头（接收端 WS 握手 / 下载请求）=====
+                    info!("[CAP][SEND-HTTP-RECV] 接收端发来请求头:\n{}", request);
                     let first_line = request.lines().next().unwrap_or("");
                     info!("[SEND] HTTP {first_line}");
                     if first_line.starts_with("GET /websocket") {
@@ -540,7 +540,7 @@ async fn handle_ws(
                 }
                 let _ = stream.shutdown().await;
                 return Ok(SessionOutcome::Failed(
-                    "等待手机确认 sendRequest 超时（no response）".into(),
+                    "等待接收端确认 sendRequest 超时（no response）".into(),
                 ));
             }
         }
@@ -552,7 +552,7 @@ async fn handle_ws(
             }
             let _ = stream.shutdown().await;
             return Ok(SessionOutcome::Failed(
-                "等待手机回报传输结果超时（no response）".into(),
+                "等待接收端回报传输结果超时（no response）".into(),
             ));
         }
 
@@ -574,10 +574,10 @@ async fn handle_ws(
         if opcode != 0x1 && opcode != 0x0 || !fin {
             continue;
         }
-        // ===== [CAP] 采集点：本机收到的 WS 帧（手机 ACK / status）=====
+        // ===== [CAP] 采集点：本机收到的 WS 帧（接收端 ACK / status）=====
         info!("[CAP][SEND-WS-FRAME] recv: opcode=0x{opcode:02x} fin={fin} len={} HEX={}", payload.len(), hex(&payload));
         let text = String::from_utf8_lossy(&payload).to_string();
-        info!("[CAP][SEND-WS-MSG] 手机发来文本: {text}");
+        info!("[CAP][SEND-WS-MSG] 接收端发来文本: {text}");
         if let Some(m) = mta_rs_core::parse_msg(&text) {
             info!("[CAP][SEND-WS-MSG] 解析: kind={} id={} name={}", m.kind, m.id, m.name);
             if let Some(v) = &m.payload {
@@ -629,7 +629,7 @@ async fn handle_ws(
             Step::WaitForDownload => {
                 request_acked = true;
                 request_sent_at = None;
-                info!("[SEND] sendRequest 已 ACK，等待手机下载");
+                info!("[SEND] sendRequest 已 ACK，等待接收端下载");
             }
             Step::AckUnknown { id, name } => {
                 let ack = protocol.ack_for(id, &name);
@@ -851,7 +851,7 @@ mod tests {
     }
 }
 
-/// 记录 P2P GO 接口当前的关联设备，用于区分「手机没连上热点」与「连上了但没发起业务连接」。
+/// 记录 P2P GO 接口当前的关联设备，用于区分「接收端没连上热点」与「连上了但没发起业务连接」。
 async fn log_station_state() {
     let devs = match tokio::process::Command::new("/usr/sbin/iw")
         .arg("dev")
@@ -887,7 +887,7 @@ async fn log_station_state() {
             })
             .unwrap_or_default();
         if stations.is_empty() {
-            info!("[SEND] 等待中：GO 接口 {ifname} 暂无手机接入（手机还没连上热点）");
+            info!("[SEND] 等待中：GO 接口 {ifname} 暂无接收端接入（接收端还没连上热点）");
         } else {
             info!("[SEND] 等待中：GO 接口 {ifname} 已接入 {stations:?}（等 DHCP 与 TCP 连接）");
         }

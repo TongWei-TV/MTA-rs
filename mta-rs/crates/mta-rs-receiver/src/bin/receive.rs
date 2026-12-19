@@ -1,7 +1,7 @@
 //! MTA 接收端 CLI（常驻）。
 //!
 //! 运行：`cargo run -p mta-rs-receiver --bin receive`
-//! 手机互传列表出现 `MTA-Debian`，点发送即可。
+//! 发送端互传列表出现 `MTA-Debian`，点发送即可。
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -54,7 +54,7 @@ fn main() -> Result<()> {
                 println!("  广播已启动，设备名: {device_name}");
                 println!("  GATT：CHAR_STATUS(read) / CHAR_P2P(write)");
                 println!();
-                println!("  手机：蓝牙 → 互传/分享 → 点 `{device_name}` → 发送文件");
+                println!("  发送端：蓝牙 → 互传/分享 → 点 `{device_name}` → 发送文件");
                 println!("  Ctrl-C 退出");
                 println!("================================================================");
                 println!();
@@ -85,11 +85,11 @@ fn main() -> Result<()> {
                     continue;
                 }
                 match instances {
-                    Some(1) => tracing::info!("[BLE] 心跳：广播实例 1，等待手机…"),
+                    Some(1) => tracing::info!("[BLE] 心跳：广播实例 1，等待发送端…"),
                     Some(n) if n > 1 => tracing::warn!(
-                        "[BLE] 广播实例 {n}（有多余/泄漏实例）。若手机搜不到，执行 sudo systemctl restart bluetooth"
+                        "[BLE] 广播实例 {n}（有多余/泄漏实例）。若发送端搜不到，执行 sudo systemctl restart bluetooth"
                     ),
-                    Some(_) => tracing::warn!("[BLE] ⚠ 广播实例为 0，手机搜不到；重启本程序"),
+                    Some(_) => tracing::warn!("[BLE] ⚠ 广播实例为 0，发送端搜不到；重启本程序"),
                     None => tracing::warn!("[BLE] 读不到 ActiveInstances"),
                 }
             }

@@ -43,8 +43,8 @@ where
     v.into().try_into().expect("value -> variant")
 }
 
-/// 加密接收的会话密钥：手机读 `CHAR_STATUS` 时在此生成临时 P-256 密钥对，
-/// 公钥写入 DeviceInfo.key；随后手机写 `CHAR_P2P` 时用留存的私钥解密。
+/// 加密接收的会话密钥：发送端读 `CHAR_STATUS` 时在此生成临时 P-256 密钥对，
+/// 公钥写入 DeviceInfo.key；随后发送端写 `CHAR_P2P` 时用留存的私钥解密。
 /// None = 未开启加密接收（明文模式）。
 pub type SessionSecret = Arc<Mutex<Option<p256::ecdh::EphemeralSecret>>>;
 
@@ -104,7 +104,7 @@ fn device_info_json(local_mac: &str, encrypt_receive: bool, secret: &SessionSecr
     } else {
         format!("{{\"state\":0,\"mac\":\"{local_mac}\"}}")
     };
-    info!("[CAP][GATT-READ][CHAR_STATUS {CHAR_STATUS_UUID}] 手机读取状态 → 返回: {payload}");
+    info!("[CAP][GATT-READ][CHAR_STATUS {CHAR_STATUS_UUID}] 发送端读取状态 → 返回: {payload}");
     payload.into_bytes()
 }
 
@@ -140,7 +140,7 @@ impl StatusCharacteristic {
     }
 }
 
-/// CHAR_P2P（只写）：手机下发 P2pInfo JSON。
+/// CHAR_P2P（只写）：发送端下发 P2pInfo JSON。
 pub struct P2pCharacteristic {
     pub tx: UnboundedSender<Vec<u8>>,
     /// 加密接收时用于解密的会话私钥（与 StatusCharacteristic 共享）。
@@ -169,7 +169,7 @@ impl P2pCharacteristic {
     fn write_value(&self, value: Vec<u8>, options: HashMap<String, OwnedValue>) {
         remember_peer(&self.peer_mac, &options);
         // ===== [CAP] 采集点：CHAR_P2P 原始写入 =====
-        // 这是手机下发的 P2pInfo，可能带前导字节、可能是密文、可能含未知字段。
+        // 这是发送端下发的 P2pInfo，可能带前导字节、可能是密文、可能含未知字段。
         info!(
             "[CAP][GATT-WRITE][CHAR_P2P {CHAR_P2P_UUID}] ===== 收到 {} 字节 =====",
             value.len()
@@ -200,7 +200,7 @@ impl P2pCharacteristic {
                             }
                             Err(e) => warn!("[CAP][GATT-WRITE][CHAR_P2P] 解密失败: {e:#}（转发原文）"),
                         },
-                        None => warn!("[CAP][GATT-WRITE][CHAR_P2P] 带 key 但本端无会话私钥（未开启加密接收或手机未读 CHAR_STATUS）"),
+                        None => warn!("[CAP][GATT-WRITE][CHAR_P2P] 带 key 但本端无会话私钥（未开启加密接收或发送端未读 CHAR_STATUS）"),
                     }
                 } else {
                     info!("[CAP][GATT-WRITE][CHAR_P2P] 无 key → 明文模式");

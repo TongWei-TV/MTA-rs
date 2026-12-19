@@ -109,7 +109,7 @@ impl P2pHelper {
         info!("[HELPER] CreateGroup ifname={ifname} ssid={ssid} freq={freq}");
 
         // 清僵尸 dnsmasq：旧版本留下的进程按 `dnsmasq.*mta-rs-wpa` 根本匹配不到，
-        // 一直占着 192.168.49.1:67，新 dnsmasq 绑不上就静默退出 → 手机拿到 OFFER
+        // 一直占着 192.168.49.1:67，新 dnsmasq 绑不上就静默退出 → 接收端拿到 OFFER
         // 却没有 ACK（真机 23:51 那次就是这样）。按 DHCP 网段特征精确清理。
         kill_stale_dnsmasq();
 
@@ -151,7 +151,7 @@ impl P2pHelper {
         }
         let mut cmd = std::process::Command::new("/usr/sbin/wpa_supplicant");
         // -f：把 wpa_supplicant 自己的事件日志（含 AP-STA-CONNECTED /
-        // 4-way handshake 失败 / deauth 原因）落到文件，排查"手机没连上热点"用。
+        // 4-way handshake 失败 / deauth 原因）落到文件，排查"接收端没连上热点"用。
         let _ = std::fs::write(WPA_LOG, b"");
         cmd.args([
             "-i",
@@ -163,7 +163,7 @@ impl P2pHelper {
             "-f",
             WPA_LOG,
             // -d：debug 级别，记录关联/四次握手细节与被踢下线的原因，
-            // 用于排查"手机连上又秒断"。
+            // 用于排查"接收端连上又秒断"。
             "-d",
             "-B",
         ])
@@ -248,7 +248,7 @@ impl P2pHelper {
         let cidr = format!("{GO_IP}/24");
         run("ip", &["addr", "replace", &cidr, "dev", &group_ifname])?;
         // dnsmasq 必须真正存活：绑不上 67 端口时旧代码 `&` 后静默退出，
-        // 表现就是"手机连上热点却拿不到 IP，永远等不到 TCP"。
+        // 表现就是"接收端连上热点却拿不到 IP，永远等不到 TCP"。
         let _ = std::fs::write("/tmp/mta-rs-p2p-dnsmasq.err", b"");
         let mut dc = std::process::Command::new("/usr/sbin/dnsmasq");
         dc.args([
@@ -295,7 +295,7 @@ impl P2pHelper {
                 .take(5)
                 .collect::<Vec<_>>()
                 .join("\n");
-            anyhow::bail!("dnsmasq 启动失败（手机将拿不到 DHCP 地址）: {detail}");
+            anyhow::bail!("dnsmasq 启动失败（接收端将拿不到 DHCP 地址）: {detail}");
         }
         self.state.lock().unwrap().dnsmasq_pid = Some(dns_pid);
         info!("[HELPER] dnsmasq 已就绪 pid={dns_pid} iface={group_ifname}");
@@ -357,7 +357,7 @@ impl P2pHelper {
 }
 
 /// 按我们自己的 DHCP 网段特征清理残留 dnsmasq（跨会话、跨版本都有效）。
-/// 轮询 GO 接口的关联设备数：手机到底有没有连上热点，journal 里一眼能看到。
+/// 轮询 GO 接口的关联设备数：接收端到底有没有连上热点，journal 里一眼能看到。
 fn spawn_station_monitor(ifname: String) {
     std::thread::spawn(move || {
         let mut last: Option<usize> = None;

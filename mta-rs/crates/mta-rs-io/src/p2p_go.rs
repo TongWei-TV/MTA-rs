@@ -10,7 +10,7 @@
 //! 不支持 5GHz 时回退 2.4GHz ch1；`MTA_P2P_CHANNEL` 可显式覆盖。
 //!
 //! 顺序（见 PROGRESS §18.15）：prepare/建组 → 等芯片稳定 → BLE 写凭据 → WSS。
-//! 这样手机收到凭据时热点/组已存在。
+//! 这样接收端收到凭据时热点/组已存在。
 
 use anyhow::{anyhow, Context};
 use mta_rs_core::{client_name, system_device_name};
@@ -21,14 +21,14 @@ use std::time::Duration;
 use tokio::process::Command;
 use tracing::{info, warn};
 
-/// 建网结果：给手机写的凭据。
+/// 建网结果：给接收端写的凭据。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupInfo {
     /// 设备级id（生成规则：进程内静态 UUID v4 的 32 位 hex），写入 P2pInfo.id / WSS senderId。
     pub id: String,
     pub ssid: String,
     pub psk: String,
-    /// AP/P2P 接口自身的 MAC（手机按 BSSID 精确连接）。
+    /// AP/P2P 接口自身的 MAC（接收端按 BSSID 精确连接）。
     pub mac: String,
     /// 本机热点 IP（NM shared 默认 10.42.0.1）。
     pub ip: String,
@@ -98,7 +98,7 @@ impl P2pCapability {
             (Some(ifname), Some(false)) => format!(
                 "无线网卡 {ifname} 不支持 Wi-Fi Direct（P2P）模式，无法按标准流程发送文件。\n\n\
                  本机当前只能使用普通 AP 近似 P2P GO，而这并非真实 P2P 网络，\
-                 手机端可能拒绝连接或无法识别。"
+                 接收端端可能拒绝连接或无法识别。"
             ),
             (Some(ifname), None) => format!(
                 "无法探测无线网卡 {ifname} 的 P2P 能力（缺少 iw 或驱动未报告模式）。\n\n\
@@ -538,7 +538,7 @@ pub async fn start_group(ifname: &str, _timeout: Duration) -> anyhow::Result<Gro
     Ok(group)
 }
 
-/// 仅采集用：合成一个不真建热点的组，手机连不上 → WSS 超时，正好作为采集终点。
+/// 仅采集用：合成一个不真建热点的组，接收端连不上 → WSS 超时，正好作为采集终点。
 fn synthetic_group_for_capture(ifname: &str) -> GroupInfo {
     GroupInfo {
         id: "0000000000000000".into(),
@@ -554,7 +554,7 @@ fn synthetic_group_for_capture(ifname: &str) -> GroupInfo {
 /// 第一步：准备热点凭据（不启动热点，避免 BLE 连接被 WiFi 切换打断）。
 ///
 /// 行为对齐真机：分组是本机的，未删除前复用同一份 SSID/PSK/ID。
-/// - `MTA_P2P_RESET=1` 时删除持久化分组并重新生成（对应手机"删除 Wi-Fi Direct 分组"）；
+/// - `MTA_P2P_RESET=1` 时删除持久化分组并重新生成（对应接收端"删除 Wi-Fi Direct 分组"）；
 /// - 已存在 `~/.config/mta-rs/p2p_group.json`（或旧 `ap_group.json`，自动迁移）时直接复用；
 /// - 否则生成一次并写回配置。
 pub async fn prepare_group(ifname: &str) -> GroupInfo {
@@ -1130,7 +1130,7 @@ pub async fn activate_group(group: &mut GroupInfo) -> anyhow::Result<()> {
     let ch_s = ch.to_string();
     // 注意：AP 模式不能设 802-11-wireless.bssid（那是 station 模式指定目标 AP 的），
     // 也不能让它随机 MAC——用 cloned-mac-address 固定为物理 MAC，
-    // 否则 hostapd 实际 BSSID 与我们写进 P2pInfo 的不一致，手机连不上。
+    // 否则 hostapd 实际 BSSID 与我们写进 P2pInfo 的不一致，接收端连不上。
     let mod_out = nmcli(
         &["connection", "modify", AP_CONNECTION,
           "802-11-wireless.mode", "ap",
@@ -1171,7 +1171,7 @@ pub async fn activate_group(group: &mut GroupInfo) -> anyhow::Result<()> {
 
     // 读回实际信道频率 + BSSID（iw dev <if> info: "addr XX:XX" / "channel N (XXXX MHz)"）。
     // 关键：写进 P2pInfo 的 mac 必须是 hostapd 实际广播的 BSSID，
-    // 否则手机按错误 BSSID 关联，表现为"密码正确却连不上"。
+    // 否则接收端按错误 BSSID 关联，表现为"密码正确却连不上"。
     if let Some((freq, bssid)) = actual_freq_and_bssid(&group.ifname).await {
         if freq != 0 {
             if freq != group.freq {

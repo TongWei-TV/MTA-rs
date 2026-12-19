@@ -37,7 +37,7 @@ pub const ASK_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct Config {
     pub download_dir: PathBuf,
     pub auto_accept: bool,
-    /// 手机看到的设备名；空则用系统设备名。
+    /// 发送端看到的设备名；空则用系统设备名。
     pub device_name: String,
     /// 是否开启加密接收：CHAR_STATUS 输出 P-256 公钥，收到加密 P2pInfo 时解密。
     pub encrypt_receive: bool,
@@ -282,7 +282,7 @@ pub async fn run(
                     if is_shutdown_error(&msg) {
                         info!("[SVC] 关机中，忽略广播重注册失败: {msg}");
                     } else {
-                        warn!("[SVC] 广播重注册失败（手机可能搜不到）: {msg}");
+                        warn!("[SVC] 广播重注册失败（发送端可能搜不到）: {msg}");
                         // 服务仍在运行，不能报「接收服务未运行」；
                         // 提示用户手动关开蓝牙，等下一次上电边沿自动重注册。
                         let _ = events.send(Event::AdvRetrying { message: msg }).await;

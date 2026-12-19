@@ -37,7 +37,7 @@ pub enum Event {
         device: String,
         mode: SendLinkMode,
     },
-    /// BLE 凭据已写入，等待手机连接。
+    /// BLE 凭据已写入，等待接收端连接。
     WaitingReceiver {
         port: u16,
         ip: String,
@@ -111,7 +111,7 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
         .map_err(|_| anyhow!("设备地址非法: {}", job.device.address))?;
     let (ble_dev, ble_info) = ble_client::read_device_info(&ble_adapter, ble_addr)
         .await
-        .context("连接手机蓝牙失败")?;
+        .context("连接接收端蓝牙失败")?;
     tracing::info!("[CAP][SEND-DEVINFO] 收到 DeviceInfo = {ble_info}");
     tracing::info!(
         "[CAP][SEND-DEVINFO] peer_key = {:?}",
@@ -121,7 +121,7 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
 
     // 1) 建网：优先真 P2P GO；失败且用户允许时自动回退普通 AP（本机常见：
     //    wpa_cli/P2P 控制面不可用，或组接口地址/DHCP 需要 root 权限）。
-    //    顺序：建网 → 等芯片稳定 → BLE 写凭据（手机收到凭据后会立即连热点）。
+    //    顺序：建网 → 等芯片稳定 → BLE 写凭据（接收端收到凭据后会立即连热点）。
     let mut via_helper = false;
     let group = match mode {
         SendLinkMode::P2pGo => {
@@ -209,8 +209,8 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
     let task_id = mta_rs_core::task_id::current_task_id();
     tracing::info!("[SEND] 业务任务 ID = {}（Random(now ms).nextLong()）", task_id);
     // 2) 先把 WSS/HTTPS 服务准备好（打包 ZIP + 监听端口 + TLS），再写凭据。
-    //    手机拿到 P2pInfo 后可能立刻连上来（大文件打包耗时更明显），
-    //    服务必须已经在监听，否则手机会连到一个没人接的端口。
+    //    接收端拿到 P2pInfo 后可能立刻连上来（大文件打包耗时更明显），
+    //    服务必须已经在监听，否则接收端会连到一个没人接的端口。
     let port = free_port().await?;
     let cfg = SenderConfig {
         task_id: task_id.clone(),
@@ -306,7 +306,7 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
     }
 
     // 3.5) 接收端接入兜底：写凭据后每 2 秒检查 GO 接口关联数。
-    //      无接入 → 重写一次 P2pInfo（手机可能把新 id 当陌生设备首次不响应）；
+    //      无接入 → 重写一次 P2pInfo（接收端可能把新 id 当陌生设备首次不响应）；
     //      一旦检出设备接入立即停止检查，之后只等服务端会话结果，
     //      握手/下载/超时由 server 自己管理，不再轮询 GO 接口。
     //      连续 5 次检查仍无接入 → 判定接收端超时，中止本次传输。
@@ -349,7 +349,7 @@ pub async fn run(job: SendJob, events: Sender<Event>) -> Result<()> {
                 forward.abort();
                 cleanup_group(&group_ifname, via_helper).await;
                 emit(Event::Failed {
-                    reason: "接收端超时：手机未连上本机热点。请确认手机已打开「互传」并处于接收界面".into(),
+                    reason: "接收端超时：接收端未连上本机热点。请确认接收端已打开「互传」并处于接收界面".into(),
                 });
                 emit(Event::Finished);
                 return Err(anyhow!("接收端多次未接入，重写 5 次后已中止本次传输"));

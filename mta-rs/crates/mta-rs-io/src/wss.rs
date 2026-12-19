@@ -1,7 +1,7 @@
 //! WSS（自签证书）→ 下载 ZIP → 解压。
 //!
 //! 消息格式 `type:id:name?json`；接收方只应答，不主动发。
-//! 流程：手机 `versionNegotiation` → ack；`sendRequest` → ack + 下载 +
+//! 流程：发送端 `versionNegotiation` → ack；`sendRequest` → ack + 下载 +
 //! `action:<n>:status?{...}`。
 
 use anyhow::{anyhow, Context, Result};
@@ -145,7 +145,7 @@ impl Ws {
         }
         let head = String::from_utf8_lossy(&buf).to_string();
         // ===== [CAP] 采集点：WebSocket 握手响应头（含全部字段）=====
-        info!("[CAP][WS-HANDSHAKE] 手机返回的响应头(原始):\n{}", head);
+        info!("[CAP][WS-HANDSHAKE] 发送端返回的响应头(原始):\n{}", head);
         if !head.starts_with("HTTP/1.1 101") && !head.starts_with("HTTP/1.0 101") {
             return Err(anyhow!(
                 "WebSocket 握手失败: {}",
@@ -541,7 +541,7 @@ fn mismatch_count(files: &[(std::path::PathBuf, u64)], expected: &[(String, u64)
         .count()
 }
 
-/// 手机生成的 zip 有时 EOCD 里的“中央目录偏移”不对，
+/// 发送端生成的 zip 有时 EOCD 里的“中央目录偏移”不对，
 /// 按 EOCD 的 cd_size 反推真实偏移并修正（最后手段）。
 fn normalize_zip(zip: &[u8]) -> Vec<u8> {
     let mut d = zip.to_vec();
@@ -1013,7 +1013,7 @@ pub async fn handle_p2p_with(payload: &[u8], out_dir: &Path, ctl: &SessionCtl) {
         warn!("[PIPE] WiFi 连接失败");
         ctl.emit(SessionEvent::Failed {
             task_id: info.id.clone(),
-            reason: "连接手机热点失败（热点可能已关闭，或 NetworkManager 拒绝）".into(),
+            reason: "连接发送端热点失败（热点可能已关闭，或 NetworkManager 拒绝）".into(),
         });
         // 连接失败也可能留下半激活的 mta-p2p，尤其是中途被中断时。
         crate::wifi::disconnect_p2p().await;

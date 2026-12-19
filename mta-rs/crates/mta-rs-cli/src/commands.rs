@@ -117,31 +117,38 @@ fn stdin_is_tty() -> bool {
     true
 }
 
-fn read_line(timeout: Duration) -> Result<Option<String>> {
+fn read_line(timeout: Option<Duration>, shutdown: Option<&Arc<AtomicBool>>) -> Result<Option<String>> {
     // 用线程 + channel 实现带超时的 stdin 读取（不阻塞主线程事件循环）。
-    let (tx, rx) = unbounded::<String>();
+    // 传入 shutdown 时按 100ms 轮询，Ctrl-C 设置标志后尽快返回，避免主线程卡在
+    // read_line 上、收不到后端事件循环发出的 Stopped。
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
         let mut line = String::new();
         if io::stdin().lock().read_line(&mut line).is_ok() {
-            let _ = tx.send_blocking(line);
+            let _ = tx.send(line);
         }
     });
-    Ok(recv_timeout(&rx, timeout).map(|l| l.trim().to_string()))
-}
-
-/// 在同步上下文里对 async_channel::Receiver 做带超时的 recv。
-/// 每次新建一个 current-thread tokio runtime（轻量，CLI 调用频率低）。
-fn recv_timeout<T: Send + 'static>(rx: &async_channel::Receiver<T>, timeout: Duration) -> Option<T> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()?;
-    rt.block_on(async {
-        match tokio::time::timeout(timeout, rx.recv()).await {
-            Ok(Ok(v)) => Some(v),
-            _ => None,
+    let deadline = timeout.map(|t| std::time::Instant::now() + t);
+    loop {
+        if shutdown.is_some_and(|s| s.load(Ordering::SeqCst)) {
+            return Ok(None);
         }
-    })
+        let wait = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Ok(None);
+                }
+                remaining.min(Duration::from_millis(100))
+            }
+            None => Duration::from_millis(100),
+        };
+        match rx.recv_timeout(wait) {
+            Ok(line) => return Ok(Some(line.trim().to_string())),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+        }
+    }
 }
 
 // ============================ receive ============================
@@ -196,19 +203,22 @@ pub fn receive(opts: &Opts) -> Result<()> {
     let (cmd_tx, cmd_rx) = unbounded::<Command>();
     let svc = recv_service::spawn(recv_cfg, events_tx, cmd_rx);
 
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let ctrlc_shutdown = shutdown.clone();
     let ctrlc_tx = cmd_tx.clone();
     ctrlc::set_handler(move || {
+        ctrlc_shutdown.store(true, Ordering::SeqCst);
         let _ = ctrlc_tx.try_send(Command::ForceShutdown);
     })?;
 
     println!("=== mta-rs 接收端（配置 {}）===", cfg_path.display());
     println!("启动广播 + GATT，常驻待机（无超时）；输入 y/n 决定是否接收某次传输，q 退出；Ctrl-C 立即断开发送端并清理。");
 
-    loop {
+    'events: loop {
         match events_rx.recv_blocking() {
             Ok(RecvEvent::Started { adapter, address, device_name }) => {
                 println!("[{adapter}] {address} 广播已启动，设备名: {device_name}");
-                println!("手机：蓝牙 → 互传 → 点 {device_name} → 发送");
+                println!("发送端：蓝牙 → 互传 → 点 {device_name} → 发送");
             }
             Ok(RecvEvent::Session(SessionEvent::Request { task_id, files, total_size })) => {
                 // 文件名是用户做决定最关心的信息，用醒目的框展示（含文件名/大小）。
@@ -230,7 +240,11 @@ pub fn receive(opts: &Opts) -> Result<()> {
                 print!("\x1b[1;36m接受 [{names}]? [y/N] ({}s 内不输入=拒绝本次，服务继续待机): \x1b[0m",
                     recv_service::ASK_TIMEOUT.as_secs());
                 let _ = io::stdout().flush();
-                match read_line(recv_service::ASK_TIMEOUT)? {
+                let line = read_line(Some(recv_service::ASK_TIMEOUT), Some(&shutdown))?;
+                if shutdown.load(Ordering::SeqCst) {
+                    break 'events;
+                }
+                match line {
                     Some(line) if line.eq_ignore_ascii_case("y") || line.eq_ignore_ascii_case("yes") => {
                         let _ = cmd_tx.try_send(Command::Decide { task_id: task_id.clone(), accept: true });
                     }
@@ -296,67 +310,161 @@ pub fn send(files: &[String], opts: &Opts) -> Result<()> {
         paths.push(p);
     }
 
-    // 启动常驻扫描：选机阶段每 2 秒刷新列表；发送阶段继续扫描但不读列表；
-    // 整个 send 结束（含显式 --device 单次发送）后 stop 扫描。
+    // 启动常驻扫描：选机阶段每 2 秒刷新列表；发送阶段继续扫描但不读列表。
+    // 一次进程内可连续发送多个设备，发送完一个后回到同一套选机流程。
     let scan = mta_rs_io::scan::spawn_scan_continuous(mta_rs_io::system_device_name());
-
-    let device = if let Some(query) = opt(opts, "device") {
-        // 显式指定：从常驻扫描结果里按子串匹配（最多等 15 秒）
-        pick_from_continuous(&scan, Some(query), Duration::from_secs(15))?
-    } else {
-        // 交互选机：列表每 2 秒刷新，60s 内不输入则取消
-        pick_from_continuous(&scan, None, Duration::from_secs(60))?
-    };
-    // 选完设备后静音扫描日志：扫描线程继续跑（供并行/后续使用），但不再刷
-    // SCAN-DEV/SCAN-SD，避免淹没发送阶段的输出。
-    scan.set_quiet(true);
-    println!("选中设备: {} ({}) RSSI={}", device.name, device.address, device.rssi);
-    // 注意：此处不 stop 扫描——发送期间扫描继续跑（只是不再读列表），
-    // 发送结束后在 send() 返回前统一 stop。
-
-    let cfg = config::load();
+    let shutdown = Arc::new(AtomicBool::new(false));
     let cancel = Arc::new(AtomicBool::new(false));
-    let job = SendJob {
-        device,
-        files: paths,
-        sender_name: if cfg.device_name.is_empty() {
-            mta_rs_io::system_device_name()
-        } else {
-            cfg.device_name.clone()
-        },
-        ap_p2p_emulation: has_opt(opts, "ap-emulation") || cfg.ap_p2p_emulation,
-        cancel: cancel.clone(),
-    };
-    let (tx, rx) = unbounded::<SendEvent>();
-    let handle = send_service::spawn(job, tx);
-
-    // Ctrl-C 置位同一个 AtomicBool：后端先发 status type=3 再收尾。
+    let ctrlc_shutdown = shutdown.clone();
     let ctrlc_cancel = cancel.clone();
     let _ = ctrlc::set_handler(move || {
+        ctrlc_shutdown.store(true, Ordering::SeqCst);
         ctrlc_cancel.store(true, Ordering::SeqCst);
     });
 
-    // 事件循环直到 Finished
-    while let Ok(ev) = rx.recv_blocking() {
-        match ev {
-            SendEvent::Preparing { device, mode } => println!("[准备] {device} 模式={}", mode.label()),
-            SendEvent::WaitingReceiver { port, ip, ssid, psk, .. } => {
-                println!("[等待] {ip}:{port} SSID={ssid} PASS={psk}（等手机接收界面连接）");
-            }
-            SendEvent::RequestSent => println!("[发送] sendRequest 已发出"),
-            SendEvent::Progress { transferred, total } => {
-                if total > 0 { println!("[发送] {}% · {transferred}/{total}", transferred * 100 / total); }
-            }
-            SendEvent::Completed => println!("[OK] 手机已保存"),
-            SendEvent::Rejected { reason } => println!("[拒绝] {reason}"),
-            SendEvent::Incomplete => println!("[WARN] 对方报告未收齐"),
-            SendEvent::Cancelled => println!("[取消]"),
-            SendEvent::Failed { reason } => println!("[ERR] {reason}"),
-            SendEvent::Finished => break,
+    let cfg = config::load();
+    let sender_name = if cfg.device_name.is_empty() {
+        mta_rs_io::system_device_name()
+    } else {
+        cfg.device_name.clone()
+    };
+    let ap_p2p_emulation = has_opt(opts, "ap-emulation") || cfg.ap_p2p_emulation;
+
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
         }
+        scan.set_quiet(false);
+        let picked = if let Some(query) = opt(opts, "device") {
+            // 显式指定：从常驻扫描结果里按子串匹配（最多等 15 秒）
+            pick_from_continuous(&scan, Some(query), Duration::from_secs(15), Some(&shutdown))
+        } else {
+            // 交互选机：列表每 2 秒刷新，60s 内不输入则取消
+            pick_from_continuous(&scan, None, Duration::from_secs(60), Some(&shutdown))
+        };
+        let device = match picked {
+            Ok(d) => d,
+            Err(e) => {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                return Err(e);
+            }
+        };
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        // 选完设备后静音扫描日志：扫描线程继续跑（供并行/后续使用），但不再刷
+        // SCAN-DEV/SCAN-SD，避免淹没发送阶段的输出。
+        scan.set_quiet(true);
+        println!("选中设备: {} ({}) RSSI={}", device.name, device.address, device.rssi);
+
+        let job = SendJob {
+            device: device.clone(),
+            files: paths.clone(),
+            sender_name: sender_name.clone(),
+            ap_p2p_emulation,
+            cancel: cancel.clone(),
+        };
+        let (tx, rx) = unbounded::<SendEvent>();
+        let handle = send_service::spawn(job, tx);
+
+        // 事件循环直到 Finished
+        let mut completed = false;
+        let mut ble_attempted = false;
+        while let Ok(ev) = rx.recv_blocking() {
+            match ev {
+                SendEvent::Preparing { device, mode } => {
+                    ble_attempted = true;
+                    println!("[准备] {device} 模式={}", mode.label())
+                }
+                SendEvent::WaitingReceiver { port, ip, ssid, psk, .. } => {
+                    println!("[等待] {ip}:{port} SSID={ssid} PASS={psk}（等接收端进入接收界面并连接）");
+                }
+                SendEvent::RequestSent => println!("[发送] sendRequest 已发出"),
+                SendEvent::Progress { transferred, total } => {
+                    if total > 0 { println!("[发送] {}% · {transferred}/{total}", transferred * 100 / total); }
+                }
+                SendEvent::Completed => {
+                    println!("[OK] 接收端已保存");
+                    completed = true;
+                }
+                SendEvent::Rejected { reason } => println!("[拒绝] {reason}"),
+                SendEvent::Incomplete => println!("[WARN] 对方报告未收齐"),
+                SendEvent::Cancelled => println!("[取消]"),
+                SendEvent::Failed { reason } => println!("[ERR] {reason}"),
+                SendEvent::Finished => break,
+            }
+        }
+        let _ = handle.join();
+
+        if shutdown.load(Ordering::SeqCst) || !completed {
+            if ble_attempted {
+                disconnect_ble(&device.address);
+            }
+            break;
+        }
+
+        // 等待用户决定是否继续；此时才断开本次发送的 BLE 连接。
+        print!("是否结束本次任务？[Y/n]（n=继续发送，Ctrl-C=清理并退出）: ");
+        let _ = io::stdout().flush();
+        let line = read_line(None, Some(&shutdown))?;
+        let continue_send = !shutdown.load(Ordering::SeqCst)
+            && matches!(
+                line.as_deref(),
+                Some("n") | Some("N") | Some("no") | Some("NO")
+            );
+
+        // 不论退出还是继续，都先断开本次已建立的 BLE 连接，避免进程退出后
+        // 残留连接，或继续发送时复用已完成的蓝牙连接。
+        if ble_attempted {
+            disconnect_ble(&device.address);
+        }
+        if !continue_send {
+            break;
+        }
+        continue;
     }
-    let _ = handle.join();
+
+    scan.stop();
     Ok(())
+}
+
+/// 显式断开本次发送建立的 BLE 连接（BlueZ 的 D-Bus 会话退出后连接可能残留）。
+fn disconnect_ble(address: &str) {
+    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("[BLE] 创建断开连接 runtime 失败: {e}");
+            return;
+        }
+    };
+    rt.block_on(async {
+        match tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::process::Command::new("bluetoothctl")
+                .args(["disconnect", address])
+                .output(),
+        )
+        .await
+        {
+            Ok(Ok(out)) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if out.status.success() {
+                    println!("[BLE] 已断开发送端连接 {address}");
+                } else {
+                    eprintln!(
+                        "[BLE] 断开发送端连接失败: {}{}",
+                        stdout.trim(),
+                        stderr.trim()
+                    );
+                }
+            }
+            Ok(Err(e)) => eprintln!("[BLE] 执行 bluetoothctl 失败: {e}"),
+            Err(_) => eprintln!("[BLE] 断开发送端连接超时（3s）"),
+        }
+    });
 }
 
 /// 从常驻扫描控制器里选设备。
@@ -367,11 +475,23 @@ fn pick_from_continuous(
     scan: &mta_rs_io::scan::ScanController,
     query: Option<&str>,
     timeout: Duration,
+    shutdown: Option<&Arc<AtomicBool>>,
 ) -> Result<mta_rs_io::scan::FoundDevice> {
-    // 先取第一批列表（最多等 timeout）
-    let mut devices = match scan.try_next_list(timeout) {
-        Some(list) if !list.is_empty() => list,
-        _ => return Err(anyhow!("扫描未发现设备，发送取消")),
+    // 先取第一批列表（最多等 timeout）；等待期间也能被 Ctrl-C 打断。
+    let deadline = std::time::Instant::now() + timeout;
+    let mut devices = loop {
+        if shutdown.is_some_and(|s| s.load(Ordering::SeqCst)) {
+            return Err(anyhow!("用户取消发送"));
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(anyhow!("扫描未发现设备，发送取消"));
+        }
+        if let Some(list) = scan.try_next_list(remaining.min(Duration::from_millis(250))) {
+            if !list.is_empty() {
+                break list;
+            }
+        }
     };
 
     if let Some(q) = query {
@@ -393,7 +513,7 @@ fn pick_from_continuous(
         .ok_or_else(|| anyhow!("无法将终端切换到 raw 模式"))?;
 
     let deadline = std::time::Instant::now() + timeout;
-    print!("\x1b[36m正在扫描（每 2 秒读取结果，有变化才更新列表，按发现顺序）；按数字键直接选，r=清空重扫，q=取消（无需回车）: \x1b[0m");
+    print!("\x1b[36m正在扫描（每 2 秒读取结果，有变化才更新列表，按发现顺序）；按数字键直接选，r=清空重扫，Ctrl-C=取消（无需回车）: \x1b[0m");
     let _ = io::stdout().flush();
 
     // 首屏先显示一次当前列表；之后每 2 秒读取扫描结果，只有变化才刷新显示。
@@ -408,6 +528,9 @@ fn pick_from_continuous(
     let mut last_poll = std::time::Instant::now();
 
     loop {
+        if shutdown.is_some_and(|s| s.load(Ordering::SeqCst)) {
+            return Err(anyhow!("用户取消发送"));
+        }
         // 先看用户是否已输入（最多等 200ms，不阻塞列表刷新）
         if let Some(key) = read_key_timeout(Duration::from_millis(200)) {
             match key {
@@ -418,7 +541,13 @@ fn pick_from_continuous(
                     last_poll = std::time::Instant::now();
                     continue;
                 }
-                'q' | '\u{3}' => return Err(anyhow!("用户取消发送")),
+                '\u{3}' => {
+                    // 终端若把 Ctrl-C 当作普通字节传给应用，也按统一取消路径处理。
+                    if let Some(s) = shutdown {
+                        s.store(true, Ordering::SeqCst);
+                    }
+                    return Err(anyhow!("用户取消发送"));
+                }
                 '\n' | '\r' | ' ' => {
                     if devices.is_empty() { continue; }
                     return Ok(devices[0].clone()); // 回车/空格=选第一个
@@ -599,7 +728,7 @@ fn interactive_brand() -> Result<u8> {
     prompt_box(&lines);
     print!("\x1b[36m请输入编号 [1-{}，回车=保留，q=取消]: \x1b[0m", choices.len());
     let _ = io::stdout().flush();
-    match read_line(Duration::from_secs(60))? {
+    match read_line(Some(Duration::from_secs(60)), None)? {
         None => Err(anyhow!("选择超时（60s），已取消")),
         Some(line) if line.is_empty() => Ok(current),
         Some(line) if line.eq_ignore_ascii_case("q") => Err(anyhow!("已取消")),

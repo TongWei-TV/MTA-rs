@@ -98,7 +98,7 @@ pub fn make_scan_service_data(name: &str, _local_addr: &str, _profile: AdvProfil
 /// 已经用满 31 字节上限（1 len + 1 type + 2 字节 16-bit UUID + 27 data），
 /// 拼接后超长 → `bt_ad_generate()` 返回 NULL，随后 bluetoothd 直接重启
 /// （NoReply / Failed to register advertisement）。
-/// 设备名本来就在扫描数据第 10..25 字节里，所以不设 LocalName 不影响手机显示。
+/// 设备名本来就在扫描数据第 10..25 字节里，所以不设 LocalName 不影响发送端显示。
 struct Advertisement {
     main_data: Vec<u8>,
     scan_data: Vec<u8>,
@@ -268,7 +268,7 @@ impl AdvertisementGuard {
         Ok(())
     }
 
-    /// 更新手机看到的名称，并立即重注册广播。
+    /// 更新发送端看到的名称，并立即重注册广播。
     pub async fn set_device_name(&mut self, name: &str) -> Result<()> {
         if self.device_name == name {
             return Ok(());
@@ -360,7 +360,7 @@ pub async fn register_advertisement(
 /// 确保适配器可发现/可连接。
 ///
 /// `Connectable` 是只读派生属性：只有设 `Discoverable=true` 才会连带打开，
-/// 否则手机能扫到却连不上。
+/// 否则发送端能扫到却连不上。
 pub async fn ensure_connectable(conn: &Connection) -> Result<()> {
     let proxy = zbus::Proxy::new(conn, BLUEZ, ADAPTER, "org.bluez.Adapter1").await?;
 
@@ -385,7 +385,7 @@ pub async fn ensure_connectable(conn: &Connection) -> Result<()> {
         Ok(on) => {
             info!("适配器 Discoverable = {on}");
             if !on {
-                warn!("Discoverable 仍为 false —— 手机可能能扫到但无法连接");
+                warn!("Discoverable 仍为 false —— 发送端可能能扫到但无法连接");
             }
         }
         Err(e) => warn!("读取 Discoverable 失败: {e}"),

@@ -67,7 +67,7 @@ async fn main() -> Result<()> {
     println!("  自动接收: 开启（收到文件请求直接接受）");
     println!("  下载目录: received_files");
     println!();
-    println!("  >>> 现在请在红米手机上操作：互传 → 选 MTA-Debian → 发送文件");
+    println!("  >>> 现在请在红米发送端上操作：互传 → 选 MTA-Debian → 发送文件");
     println!("  >>> 采集中…（Ctrl-C 结束）");
     println!();
 

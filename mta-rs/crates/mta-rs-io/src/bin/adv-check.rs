@@ -2,7 +2,7 @@
 //!
 //! 运行：cargo run -p mta-rs-io --bin adv-check
 //!
-//! 成功标志：打印“广播已启动”，且手机互传列表里出现 `MTA-Debian`。
+//! 成功标志：打印“广播已启动”，且发送端互传列表里出现 `MTA-Debian`。
 
 use anyhow::{Context, Result};
 use std::time::Duration;
@@ -65,7 +65,7 @@ async fn main() -> Result<()> {
     println!("================================================================");
     println!("  广播已启动。扫描响应已带设备名: {}", client_name());
     println!();
-    println!("  手机验证：设置 → 蓝牙 → 互传/分享，刷新设备列表，");
+    println!("  发送端验证：设置 → 蓝牙 → 互传/分享，刷新设备列表，");
     println!("           应能看到 `{}`，点击应开始配对/传文件。", client_name());
     println!();
     println!("  按 Ctrl-C 退出（会显式撤销广播，释放实例）。");
