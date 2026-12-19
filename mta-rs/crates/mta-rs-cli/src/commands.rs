@@ -237,15 +237,16 @@ pub fn receive(opts: &Opts) -> Result<()> {
                     continue;
                 }
                 let names = files.iter().map(|f| f.name.clone()).collect::<Vec<_>>().join(", ");
-                print!("\x1b[1;36m接受 [{names}]? [y/N] ({}s 内不输入=拒绝本次，服务继续待机): \x1b[0m",
+                print!("\x1b[1;36m接受 [{names}]? [Y/n] (回车=接受，{}s 内不输入=拒绝本次，服务继续待机): \x1b[0m",
                     recv_service::ASK_TIMEOUT.as_secs());
                 let _ = io::stdout().flush();
                 let line = read_line(Some(recv_service::ASK_TIMEOUT), Some(&shutdown))?;
                 if shutdown.load(Ordering::SeqCst) {
                     break 'events;
                 }
+                // 空行（直接回车）等同 y；其余仍按 y/yes 接受，其它拒绝。
                 match line {
-                    Some(line) if line.eq_ignore_ascii_case("y") || line.eq_ignore_ascii_case("yes") => {
+                    Some(line) if line.is_empty() || line.eq_ignore_ascii_case("y") || line.eq_ignore_ascii_case("yes") => {
                         let _ = cmd_tx.try_send(Command::Decide { task_id: task_id.clone(), accept: true });
                     }
                     _ => {
