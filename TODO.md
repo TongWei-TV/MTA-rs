@@ -124,7 +124,7 @@ cd ~/DSH-Tauri/MTA-LINUX/mtapy-rs && ./install-user.sh
 - [x] 单测 `compare_detects_nic_and_capability_changes` 更新：仅 MAC 变化 → `Unchanged` + `!needs_adv_refresh()`。
 - 编译验证：`cargo +stable build -p mtapy-io --offline` 通过。
 
-## 🐛 待查：本机发送时扫描不到红米 Note 11T Pro+（2026-12-15，明天再动）
+## ✅ 已收口：红米 Note 11T Pro+ 扫描/发送问题（2026-12-15 记录；修复见 P2pInfo.mac）
 
 ### 问题现象
 - 本机打开发送面板选设备时，列表里没有红米，只有魅族。
@@ -148,11 +148,14 @@ cd ~/DSH-Tauri/MTA-LINUX/mtapy-rs && ./install-user.sh
 ### 根因（2026-12-15 晚修订，依据拆包文档纠正早期结论）
 早期"红米完全不发 `00003331`"的结论**不准确**。`hisdocs/小米互传广播.md:90-98` 证实小米与魅族发同一套 MTA 结构：`00003331-0000-1000-8000-008123456789` ADV + 品牌帧 + SCAN_RSP 名字帧。抓到的红米数据用文档一对照全部对得上：`00001b1e`=`292000000000` 是 6B 品牌帧（brand=0x1e=30→项目映射"小米"、flags=0x1b 低两位=5G+加密，文档第 17/48 行明确以此为例）；`0000ffff`=`0000000000000000`+`2920`+`童炜的Redmi `+`01` 是 27B SCAN_RSP 名字帧（8B 零+2B ID+15B 名字+1B 标志，文档第 56-63 行）。项目 `brand_from_uuid_str` / `name_from_service_data` 本就按小米布局实现。真正卡点在发现阶段：`scan.rs:290-294` 的 `DiscoveryFilter.uuids` 和 `scan.rs:123-125` 的 `is_mta_uuids` 只认 `00003331`；红米 MTA 广播受状态门控（`v1/a.v()` 三个反条件、`l==true` 时重复请求被静默丢弃、空闲降频 1000ms，文档第 95/168 行），扫描窗口内没拿到带 `00003331` 的 ADV → 被过滤。
 
-### 修复方案（明天，待用户确认；已剔除垃圾方法）
-- [ ] **优先排查广播态，不改发现门槛**：让红米真正进入 MTA 广播态（`startServer` 成功、避免 `l==true` 重复请求被吞），扫描窗口覆盖 1000ms 降频并正确处理 SCAN_RSP（文档第 95-96 行）。红米能发出 `00003331` 时现有 `is_mta_uuids` 即命中，无需放宽门槛。
+### 后续结论（2026-12-19，本项不再作为待办）
+- **备用识别不是有效修复**：后续曾用 `fcc0` + `fdaa` 备用识别规则让红米进入设备列表，但进入列表后仍无法发起 MTA 文件传输；该备用识别代码已从 `scan.rs` 清理。
+- **实际修复**：见后文《确诊 + 修复：P2pInfo.mac 填错地址》（2026-12-18）。根因是 `P2pInfo.mac` 应填 P2P Device Address（c0），而不是 group BSSID（c2）；修复后红米发送已真机验证成功，本项据此收口。
+- 以下为历史方案记录，均已放弃/不执行：
+
+### 旧方案（已放弃）
 - [ ] ~~把主服务门槛放宽到小米私有族（`0xfdaa`/`00009955`/`0000ffff`）~~ **已废弃**：`0xfdaa` 是私有 GATT 服务 UUID 且随机型变化，硬编码成发现门槛是垃圾方法（误判 + 不稳定）。`MTA_ADV_SERVICE_UUID=0xfdaa` 仅作过诊断验证，不作为修复方向。
 - [ ] **manufacturerData `0x038F` 辅助发现：用户决策——暂不引入项目**。属小米私有协议、与 MTA 不兼容，引入即"垃圾方法"，避免。仅在诊断时可参考匿名 mfg=911 包判断红米是否在附近。
-- [ ] **名字解析（可选，不影响能否发现）** `scan.rs:67-99 decode_name`：白名单 `" -_()[]·.私"` 缺 `+`，`童炜的Redmi Note 11T Pro+` 的 `+` 会导致名字截断/回退到 MAC；可扩到常见标点。
 - [ ] **品牌帧无需改**：`00001b1e` 已被 `brand_from_uuid_str` 解析出 brand=30，项目 `brand_to_type` 映射显示为"小米"（非"Redmi"，映射表所致），不影响发现。
 
 ### 边界
@@ -326,6 +329,7 @@ cd ~/DSH-Tauri/MTA-LINUX/mtapy-rs && ./install-user.sh
 - 编译全通过：`cargo build -p mtapy-io --offline`、`cargo build --release -p mtapy-gtk --offline`、`cargo test -p mtapy-io --offline --no-run`（仅编译测试，未运行，AGENTS.md）。
 - ⚠️ 未安装（AGENTS.md 禁止自行 install）：用户本人 `cd mtapy-rs && sh install-user.sh` 后生效；装完观察红米是否进发送面板列表。
 - ✅ 用户已安装（mtime 23:18:41）：23:27 日志确认红米 `mta=true` 进入发送面板列表 → 兜底识别修复成功。
+- ⚠️ **2026-12-19 更正**：该 `fcc0`+`fdaa` 兜底识别只能让红米进入设备列表，实际无法进行 MTA 文件传输；相关兜底代码已清理，不再视为修复方案。红米发送的实际修复见后文《确诊 + 修复：P2pInfo.mac 填错地址》。
 
 ## 🐛 调查：本机→红米发送失败 = 红米不起 MTA GATT server（2026-12-17，未解决）
 - 用户方向：红米→本机已完成（TODO.md:82-118，唯一尾巴"手机显示失败但实际成功"）；当前要打通**本机→红米**。
@@ -405,7 +409,7 @@ cd ~/DSH-Tauri/MTA-LINUX/mtapy-rs && ./install-user.sh
 - `1801` = Generic Attribute Profile，标准 GATT 服务声明，不携带厂商数据；红米广播帧里也没有公钥形状内容。
 
 ### 📝 小米官方 5 份 PDF 结论（用户 12-17 提供，判定无用）
-- 文件：`hisdocs/文档中心-{服务发现,服务连接,服务注册及注销,基础通讯库,文件互传能力}.pdf`（pId 2371/2372/2370/2375/2376），另生成同名 `.txt` 提取文本（中间产物，待用户决定是否删除）。
+- 文件：`hisdocs/文档中心-{服务发现,服务连接,服务注册及注销,基础通讯库,文件互传能力}.pdf`（pId 2371/2372/2370/2375/2376）；同名 `.txt` 提取文本为中间产物，已于 2026-12-19 清理。
 - 内容是**小米妙享 IDM SDK 开发文档**（IDMClient/IDMServer/IDMTransFile API），不含底层协议格式（无广播 UUID/ServiceData/GATT 值）。
 - 印证：IDM 服务发现按服务 ID/ServiceFilter 匹配、连接依赖双方均为 IDM 服务、`connectService()` 双方确认——正对应红米 logcat 的 Lyra/`LyraDifferentAccountShare`/NetBusManager 私有通道，与 MTA(3331/9955) 互不触发。
 - 硬门槛：服务注册需邮件申请小米授权；手机侧限 BLE5.0+/Android10+/高通芯片（红米 note11TPro+ 是联发科）；FileShare Kit 基于 TCP 数据流、小米互传接口只能 `Intent.createChooser` 从 App 内拉起。
