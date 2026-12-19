@@ -13,7 +13,7 @@
 //! 这样接收端收到凭据时热点/组已存在。
 
 use anyhow::{anyhow, Context};
-use mta_rs_core::{client_name, system_device_name};
+use mta_rs_core::client_name;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -654,11 +654,9 @@ pub async fn prepare_group(ifname: &str) -> GroupInfo {
         }
     }
 
-    // 首次生成：SSID = DIRECT-<hostname hash 2 位>-<MTA-发行版>。
-    // 后缀用 MTA-<os>（如 MTA-Debian），主机名只参与 hash，保证多台同发行版不撞名。
-    let host = system_device_name();
-    let hash: u32 = host.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
-    let ssid = format!("DIRECT-{:02}-{}", hash % 100, short_name);
+    // 首次生成：SSID = DIRECT-<device_id 哈希映射的 2 个字符>-<MTA-发行版>。
+    // 两字符取设备级 id 的哈希并映射到 0-9a-z；不改已有 p2p_group.json 的 SSID。
+    let ssid = format!("DIRECT-{}-{}", ssid_hash_chars(&device_id), short_name);
     let psk = random_psk();
     let id = device_id.clone();
 
@@ -689,6 +687,16 @@ pub async fn prepare_group(ifname: &str) -> GroupInfo {
     info!("[AP] 凭据已生成（未启动）: id={} ssid={} psk={} mac={} ch={} freq={}MHz",
         group.id, group.ssid, group.psk, group.mac, ch, freq);
     group
+}
+
+/// 设备级 id 哈希映射为 SSID 的 2 个字符（0-9a-z）。
+fn ssid_hash_chars(device_id: &str) -> String {
+    const CHARS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let hash: u32 = device_id
+        .bytes()
+        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+    let n = (hash % (36 * 36)) as usize;
+    format!("{}{}", CHARS[n / 36] as char, CHARS[n % 36] as char)
 }
 
 /// 随机 8 位 PSK（用 File::read_exact 只读 8 字节，大小写字母+数字）。
