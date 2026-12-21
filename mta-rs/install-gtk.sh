@@ -11,11 +11,11 @@ fi
 echo ">> 构建 release GTK"
 cargo build --release -p mta-rs-gtk
 
-BIN="$HOME/.local/bin/mta-rs-gui"
-mkdir -p "$BIN" 2>/dev/null || true
+BIN="$HOME/.local/bin/mta-rs-gtk"
+mkdir -p "$(dirname "$BIN")" 2>/dev/null || true
 mkdir -p "$(dirname "$BIN")" "$HOME/.local/share/applications" \
     "$HOME/.local/share/icons/hicolor/scalable/apps" "$HOME/.local/share/dbus-1/services"
-install -m755 target/release/mta-rs-gui "$HOME/.local/bin/mta-rs-gui"
+install -m755 target/release/mta-rs-gtk "$HOME/.local/bin/mta-rs-gtk"
 
 APP_ID="io.github.mta_rs.MtaRs"
 ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
@@ -33,6 +33,30 @@ if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database -q "$APP_DIR" 2>/dev/null || true
 fi
 
+# 运行时资源（brands.json / 品牌图标 / 托盘图标）不编进二进制，装到 XDG 数据目录。
+# 前端按 $XDG_DATA_HOME/mta-rs（缺省 ~/.local/share/mta-rs）读取。
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/mta-rs"
+echo ">> 安装运行时资源到 $DATA_DIR"
+mkdir -p "$DATA_DIR/icons/brands"
+install -m644 resources/brands.json "$DATA_DIR/brands.json"
+install -m644 resources/icons/tray-normal-22.argb resources/icons/tray-normal-48.argb \
+    resources/icons/tray-offline-22.argb resources/icons/tray-offline-48.argb \
+    "$DATA_DIR/icons/"
+install -m644 resources/icons/brands/*.png "$DATA_DIR/icons/brands/"
+
 echo "GTK 前端已安装：$BIN"
-echo "应用菜单：MTA 互传；注意 GTK 与 CLI 共用同一二进制 $BIN（含 GTK 前端）"
-echo "两个 root helper 由 install-user.sh 安装；若未装过请先运行 ./install-user.sh"
+echo "运行时资源：$DATA_DIR（brands.json / 品牌图标 / 托盘图标，可自定义覆盖）"
+echo "应用菜单：MTA 互传（GTK 前端为独立二进制 $BIN，不含 CLI 子命令）"
+
+# 两个 root helper 必须装到系统目录（systemd system unit / 系统 D-Bus / polkit），
+# GTK 的蓝牙复位与真 P2P GO 发送依赖它们。为让本脚本自包含、
+# 与 install-user.sh 无先后依赖，这里直接构建并安装。
+echo ">> 构建 + 安装蓝牙复位 helper（root，需 sudo）"
+cargo build --release -p mta-rs-bt-helper
+sh crates/mta-rs-bt-helper/install-helper.sh
+
+echo ">> 构建 + 安装 P2P GO helper（root，需 sudo）"
+cargo build --release -p mta-rs-p2p-helper
+sh crates/mta-rs-p2p-helper/install-helper.sh
+
+echo "全部完成。CLI（mta-rs）为可选，由 install-user.sh 单独安装；本脚本不依赖它。"

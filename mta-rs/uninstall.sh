@@ -51,7 +51,7 @@ sudo rm -f /usr/share/polkit-1/actions/io.github.mta_rs.bluetooth_reset.policy
 # ---------- 3. 删除用户级文件 ----------
 echo
 echo ">> 删除用户级二进制 / 桌面项 / 图标 / D-Bus service"
-for name in mta-linux mta-receive mta-rs mta-rs-gui; do
+for name in mta-linux mta-receive mta-rs mta-rs-gtk; do
     rm -f "$HOME/.local/bin/$name"
 done
 for id in io.github.mtalinux.MtaLinux io.github.mta_rs.MtaRs io.github.mta_rs.MtaRsReceive; do
@@ -59,6 +59,13 @@ for id in io.github.mtalinux.MtaLinux io.github.mta_rs.MtaRs io.github.mta_rs.Mt
     rm -f "$HOME/.local/share/dbus-1/services/$id.service"
     rm -f "$HOME/.local/share/icons/hicolor/scalable/apps/$id.svg"
 done
+# 运行时资源（仅删安装脚本装入的文件，保留用户可能放入的自定义文件）。
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/mta-rs"
+rm -f "$DATA_DIR/brands.json"
+rm -f "$DATA_DIR/icons/tray-normal-22.argb" "$DATA_DIR/icons/tray-normal-48.argb" \
+      "$DATA_DIR/icons/tray-offline-22.argb" "$DATA_DIR/icons/tray-offline-48.argb"
+rm -f "$DATA_DIR/icons/brands/"*.png
+rmdir "$DATA_DIR/icons/brands" "$DATA_DIR/icons" "$DATA_DIR" 2>/dev/null || true
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -q -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 fi

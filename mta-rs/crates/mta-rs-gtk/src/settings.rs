@@ -292,8 +292,70 @@ pub fn present(ui: &Rc<Ui>) {
     }
     send_group.add(&ap_emulation);
 
+    page.add(&send_group);
+
+    // ---- 状态 ----
+    let status = adw::PreferencesGroup::new();
+    status.set_title("状态");
+    status.set_description(Some("接收服务运行状态；改了网卡或广播参数后可在此重启服务"));
+
+    let current = adw::ActionRow::new();
+    current.set_title("接收服务");
+    // 只显示服务状态的最短描述，不写托盘 detail（会被传输进度覆盖成「接收中 45%」）。
+    // 窗口晚开时用持久化的 service_status 初始化，之后由 set_service_status 实时刷新。
+    current.set_subtitle(&ui.service_status.borrow());
+    // 存弱引用：窗口关闭后 set_service_status 会自动跳过，避免悬空。
+    *ui.status_row.borrow_mut() = Some(current.downgrade());
+    status.add(&current);
+
+    let restart_row = adw::ActionRow::new();
+    restart_row.set_title("重启服务");
+    restart_row.set_subtitle("重新探测网卡能力并注册广播（品牌/设备名改动也会立即生效）");
+    let restart_btn = gtk::Button::with_label("重启");
+    restart_btn.set_valign(gtk::Align::Center);
+    restart_row.add_suffix(&restart_btn);
+    status.add(&restart_row);
+    {
+        let ui = ui.clone();
+        restart_btn.connect_clicked(move |_| ui.restart_service());
+    }
+    page.add(&status);
+
+    // ---- 本机（放在状态下方）----
+    let identity = adw::PreferencesGroup::new();
+    identity.set_title("本机");
+    let default_name = system_device_name();
+    identity.set_description(Some(&format!(
+        "手机互传列表和发送文件时显示的名字。留空则使用系统设备名：{}",
+        default_name
+    )));
+    // 用 ActionRow + GTK4 原生 Entry：AdwEntryRow 没有 placeholder 属性，
+    // 而我们需要「清空时显示默认名」作为占位提示（不是把默认名写进文本）。
+    let name_row = adw::ActionRow::new();
+    name_row.set_title("设备名称");
+    name_row.set_subtitle("留空则使用系统设备名");
+    let name_entry = gtk::Entry::new();
+    name_entry.set_placeholder_text(Some(&default_name));
+    name_entry.set_hexpand(true);
+    name_entry.set_valign(gtk::Align::Center);
+    // 配置为空时输入框留空，placeholder 显示默认名；否则显示配置值。
+    {
+        let cfg = ui.config.borrow();
+        if !cfg.device_name.trim().is_empty() {
+            name_entry.set_text(&cfg.device_name);
+        }
+    }
+    name_row.add_suffix(&name_entry);
+    // 自己管理应用按钮：文本改动且未保存时显示，保证修改后一定出现。
+    let apply_btn = gtk::Button::with_label("应用");
+    apply_btn.set_valign(gtk::Align::Center);
+    apply_btn.set_tooltip_text(Some("保存设备名称并更新广播"));
+    apply_btn.set_visible(false);
+    name_row.add_suffix(&apply_btn);
+    identity.add(&name_row);
+
     // 本机发送时声明的品牌（主广播 ServiceData UUID 低字节）。
-    // 默认 0 = 未知品牌，不冒用任何真机厂商；可选映射表内的品牌。
+    // 只对广播有用，故放在「本机」组；默认 0 = 未知品牌，不冒用任何真机厂商。
     let brand_row = adw::ComboRow::new();
     brand_row.set_title("发送时声明的品牌");
     brand_row.set_subtitle(
@@ -335,60 +397,45 @@ pub fn present(ui: &Rc<Ui>) {
             tracing::info!("[SETTINGS] 发送时声明品牌 = 0x{brand:02x} ({label})");
         });
     }
-    send_group.add(&brand_row);
-    page.add(&send_group);
+    identity.add(&brand_row);
 
-    // ---- 状态 ----
-    let status = adw::PreferencesGroup::new();
-    status.set_title("状态");
-    status.set_description(Some("接收服务运行状态；改了网卡或广播参数后可在此重启服务"));
-
-    let current = adw::ActionRow::new();
-    current.set_title("接收服务");
-    current.set_subtitle(&ui.tray_state.borrow().detail);
-    status.add(&current);
-
-    let restart_row = adw::ActionRow::new();
-    restart_row.set_title("重启服务");
-    restart_row.set_subtitle("重新探测网卡能力并注册广播（品牌/设备名改动也会立即生效）");
-    let restart_btn = gtk::Button::with_label("重启");
-    restart_btn.set_valign(gtk::Align::Center);
-    restart_row.add_suffix(&restart_btn);
-    status.add(&restart_row);
-    {
-        let ui = ui.clone();
-        restart_btn.connect_clicked(move |_| ui.restart_service());
-    }
-    page.add(&status);
-
-    // ---- 本机（放在状态下方）----
-    let identity = adw::PreferencesGroup::new();
-    identity.set_title("本机");
-    identity.set_description(Some(&format!(
-        "手机互传列表和发送文件时显示的名字。留空则使用系统设备名：{}",
-        system_device_name()
-    )));
-    let name_row = adw::EntryRow::new();
-    name_row.set_title("设备名称");
-    name_row.set_text(&ui.config.borrow().device_name);
-    name_row.set_show_apply_button(true);
-    identity.add(&name_row);
     page.add(&identity);
     {
         let ui = ui.clone();
-        name_row.connect_apply(move |row| {
-            let value = row.text().trim().to_string();
-            if value == ui.config.borrow().device_name {
+        let apply_btn = apply_btn.clone();
+        name_entry.connect_changed(move |entry| {
+            // 输入框文本始终就是配置值本身（空串代表用系统默认名，由 placeholder 显示）。
+            // 与已保存值不同才显示应用按钮。
+            let current = entry.text().trim().to_string();
+            let saved = ui.config.borrow().device_name.clone();
+            apply_btn.set_visible(current != saved);
+        });
+    }
+    {
+        let ui = ui.clone();
+        // 用弱引用打破 name_entry ↔ apply_btn 的循环（二者同为 name_row 的 suffix，
+        // 但闭包互相持有仍会形成环）。
+        let name_entry_weak = name_entry.downgrade();
+        apply_btn.connect_clicked(move |btn| {
+            let Some(name_entry) = name_entry_weak.upgrade() else { return };
+            let value = name_entry.text().trim().to_string();
+            let saved = ui.config.borrow().device_name.clone();
+            if value == saved {
+                btn.set_visible(false);
                 return;
             }
-            ui.config.borrow_mut().device_name = value.clone();
+            ui.config.borrow_mut().device_name = value;
             {
                 let cfg = ui.config.borrow();
                 if let Err(e) = crate::config::save(&cfg) {
                     tracing::warn!("保存配置失败: {e}");
                 }
             }
-            let _ = ui.cmd_tx.borrow().try_send(Command::SetDeviceName(value));
+            // 设备名进入广播扫描响应，必须重注册广播才生效。复用统一的「重启服务」
+            // 路径（与品牌/加密一致）：旧服务完整注销广播/GATT 后再按新名字拉起，
+            // 避免 set_device_name 就地 reregister 时 200ms 空窗被心跳误报成广播丢失。
+            ui.restart_service();
+            btn.set_visible(false);
         });
     }
 

@@ -40,7 +40,6 @@ use zbus::Connection;
 use mta_rs_core::AdvProfile;
 
 const BLUEZ: &str = "org.bluez";
-const ADAPTER: &str = "/org/bluez/hci0";
 const ADV_MANAGER_IFACE: &str = "org.bluez.LEAdvertisingManager1";
 const ADV_PATH: &str = "/org/mta/advertisement0";
 
@@ -155,7 +154,14 @@ impl Advertisement {
 /// 注销后等一小段时间让 BlueZ 释放槽位，避免紧接着的注册撞上
 /// `Maximum advertisements reached`。返回是否确实注销了一个旧实例。
 pub async fn cleanup_stale(conn: &Connection) -> bool {
-    let proxy = match zbus::Proxy::new(conn, BLUEZ, ADAPTER, ADV_MANAGER_IFACE).await {
+    let adapter = match crate::bluez::adapter_path() {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("[ADV] 清理残留广播：找不到蓝牙适配器: {e}");
+            return false;
+        }
+    };
+    let proxy = match zbus::Proxy::new(conn, BLUEZ, adapter, ADV_MANAGER_IFACE).await {
         Ok(p) => p,
         Err(e) => {
             warn!("[ADV] 清理残留广播：连不上 LEAdvertisingManager1: {e}");
@@ -204,7 +210,8 @@ impl AdvertisementGuard {
         if self.unregistered {
             return Ok(());
         }
-        let proxy = match zbus::Proxy::new(&self.conn, BLUEZ, ADAPTER, ADV_MANAGER_IFACE).await {
+        let adapter = crate::bluez::adapter_path()?;
+        let proxy = match zbus::Proxy::new(&self.conn, BLUEZ, adapter, ADV_MANAGER_IFACE).await {
             Ok(proxy) => proxy,
             Err(e) => {
                 warn!("[ADV] 注销广播失败：连接 LEAdvertisingManager1 失败: {e}");
@@ -240,7 +247,8 @@ impl AdvertisementGuard {
     /// `ActiveInstances` 显示 1，也能保证这个实例确实属于当前连接、并且配置是最新的。
     pub async fn reregister(&mut self) -> Result<()> {
         if !self.unregistered {
-            let proxy = zbus::Proxy::new(&self.conn, BLUEZ, ADAPTER, ADV_MANAGER_IFACE).await?;
+            let adapter = crate::bluez::adapter_path()?;
+            let proxy = zbus::Proxy::new(&self.conn, BLUEZ, adapter, ADV_MANAGER_IFACE).await?;
             let path = ObjectPath::try_from(ADV_PATH)?;
             let r: Result<(), zbus::Error> = proxy
                 .call("UnregisterAdvertisement", &(path,))
@@ -314,7 +322,8 @@ pub async fn register_advertisement(
         .await
         .context("导出 advertisement 对象失败")?;
 
-    let proxy = zbus::Proxy::new(conn, BLUEZ, ADAPTER, ADV_MANAGER_IFACE)
+    let adapter = crate::bluez::adapter_path()?;
+    let proxy = zbus::Proxy::new(conn, BLUEZ, adapter, ADV_MANAGER_IFACE)
         .await
         .context("创建 LEAdvertisingManager1 代理失败")?;
 
@@ -362,7 +371,8 @@ pub async fn register_advertisement(
 /// `Connectable` 是只读派生属性：只有设 `Discoverable=true` 才会连带打开，
 /// 否则发送端能扫到却连不上。
 pub async fn ensure_connectable(conn: &Connection) -> Result<()> {
-    let proxy = zbus::Proxy::new(conn, BLUEZ, ADAPTER, "org.bluez.Adapter1").await?;
+    let adapter = crate::bluez::adapter_path()?;
+    let proxy = zbus::Proxy::new(conn, BLUEZ, adapter, "org.bluez.Adapter1").await?;
 
     // 不修改系统级 Pairable：它是 org.bluez.Adapter1 的全局属性，所有蓝牙客户端共用。
     // 强行设为 true 会覆盖用户/系统设的不可配对状态；实测 MTA 文件收发不依赖此值

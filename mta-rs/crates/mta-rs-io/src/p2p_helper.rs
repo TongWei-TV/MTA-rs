@@ -17,7 +17,7 @@ use zbus::proxy;
 trait Helper {
     #[zbus(name = "CreateGroup")]
     fn create_group(&self, ifname: &str, ssid: &str, psk: &str, band: u32)
-        -> zbus::Result<(String, u32)>;
+        -> zbus::Result<(String, String, u32)>;
     #[zbus(name = "DestroyGroup")]
     fn destroy_group(&self) -> zbus::Result<()>;
     #[zbus(name = "Active")]
@@ -48,7 +48,7 @@ pub async fn create_group(
     let proxy = HelperProxy::new(&conn)
         .await
         .context("找不到 P2P helper（请先安装并启动 mta-rs-p2p-helper.service）")?;
-    let (bssid, actual_freq) = proxy
+    let (bssid, p2p_dev_addr, actual_freq) = proxy
         .create_group(ifname, ssid, psk, band)
         .await
         .context("helper CreateGroup 失败")?;
@@ -57,6 +57,7 @@ pub async fn create_group(
         ssid: ssid.to_string(),
         psk: psk.to_string(),
         mac: bssid,
+        p2p_dev_addr,
         ip: "192.168.49.1".into(),
         ifname: ifname.to_string(),
         freq: actual_freq,

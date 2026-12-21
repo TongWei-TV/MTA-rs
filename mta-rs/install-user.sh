@@ -38,7 +38,17 @@ else
     echo ">> 未找到 setcap（libcap2-bin），无法自动授予 CAP_NET_ADMIN；真 P2P 将不可用。"
 fi
 
+# 运行时资源（brands.json）不编进二进制，装到 XDG 数据目录，CLI 与 GTK 共用。
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/mta-rs"
+echo ">> 安装运行时资源到 $DATA_DIR"
+mkdir -p "$DATA_DIR/icons/brands"
+install -m644 resources/brands.json "$DATA_DIR/brands.json"
+for f in resources/icons/brands/*.png; do
+    [ -e "$f" ] && install -m644 "$f" "$DATA_DIR/icons/brands/"
+done
+
 echo "已安装：$BIN"
+echo "运行时资源：$DATA_DIR（brands.json，可自定义覆盖）"
 echo "配置目录：~/.config/mta-rs（旧 mta-linux / mta-receive 配置会自动迁移）"
 echo "使用："
 echo "  mta-rs                     启动接收（广播常驻，手机发文件时 y/n 确认）"

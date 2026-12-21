@@ -33,3 +33,8 @@ tokio-rustls = "0.26"
 async-channel = "2"
 futures-util = "0.3"
 ctrlc = "3"
+
+# 剥离符号表/调试信息：四个二进制合计省约 15M，不影响运行逻辑。
+# 崩溃堆栈会丢失函数名，但 release 发布本就不需要。
+[profile.release]
+strip = true

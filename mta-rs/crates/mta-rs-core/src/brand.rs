@@ -10,15 +10,13 @@
 //!              bit1 = 支持 ECDH+AES/CTR 加密
 //! ```
 //!
-//! 品牌清单与识别规则全部来自 JSON：内置默认 `include_str!("../../../resources/brands.json")`，
+//! 品牌清单与识别规则全部来自运行时 JSON：`resources/brands.json`（见 [`crate::resources`]），
 //! 可被 `~/.config/mta-rs/brands.json` 覆盖。新增品牌只需改 JSON，无需改代码/重编译。
 //!
 //! 查找规则：先按各条目的 `ids` 精确匹配（如 31 → Redmi），未命中再按 `ranges` 段匹配。
 
 use serde::Deserialize;
 use std::sync::{Arc, OnceLock};
-
-const BUILTIN_BRANDS: &str = include_str!("../../../resources/brands.json");
 
 #[derive(Debug, Clone, Deserialize)]
 struct BrandEntry {
@@ -41,21 +39,40 @@ static BRANDS: OnceLock<Arc<BrandsFile>> = OnceLock::new();
 
 fn brands() -> &'static Arc<BrandsFile> {
     BRANDS.get_or_init(|| {
-        // 外部覆盖：~/.config/mta-rs/brands.json
-        let mut data = BUILTIN_BRANDS.to_string();
+        // 1) 用户覆盖清单：~/.config/mta-rs/brands.json
         let external = crate::config::user_config_dir().join("mta-rs").join("brands.json");
-        if let Ok(s) = std::fs::read_to_string(&external) {
+        let loaded = std::fs::read_to_string(&external).ok().and_then(|s| {
             match serde_json::from_str::<BrandsFile>(&s) {
                 Ok(v) if !v.brands.is_empty() => {
-                    data = s;
                     eprintln!("[brand] 使用外部品牌清单: {}", external.display());
+                    Some(v)
                 }
-                Ok(_) => eprintln!("[brand] 外部清单为空，使用内置默认"),
-                Err(e) => eprintln!("[brand] 外部清单解析失败({e})，使用内置默认"),
+                Ok(_) => {
+                    eprintln!("[brand] 外部清单为空，改用资源目录");
+                    None
+                }
+                Err(e) => {
+                    eprintln!("[brand] 外部清单解析失败({e})，改用资源目录");
+                    None
+                }
             }
-        }
-        let parsed: BrandsFile = serde_json::from_str(&data).unwrap_or_else(|e| {
-            panic!("内置 brands.json 解析失败（编译期资源损坏）: {e}");
+        });
+        // 2) 运行时资源清单：<数据目录>/brands.json
+        let parsed = loaded.unwrap_or_else(|| {
+            let res = crate::resources::resource("brands.json");
+            match std::fs::read_to_string(&res) {
+                Ok(s) => match serde_json::from_str::<BrandsFile>(&s) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("[brand] 资源 brands.json 解析失败({e})，品牌映射为空: {}", res.display());
+                        BrandsFile { brands: vec![] }
+                    }
+                },
+                Err(e) => {
+                    eprintln!("[brand] 资源 brands.json 读取失败({e})，品牌映射为空: {}", res.display());
+                    BrandsFile { brands: vec![] }
+                }
+            }
         });
         Arc::new(parsed)
     })

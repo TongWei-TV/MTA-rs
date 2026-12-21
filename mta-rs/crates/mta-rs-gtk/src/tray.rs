@@ -34,16 +34,20 @@ impl Default for TrayState {
     }
 }
 
-const PX_NORMAL_22: &[u8] = include_bytes!("../../../resources/icons/tray-normal-22.argb");
-const PX_NORMAL_48: &[u8] = include_bytes!("../../../resources/icons/tray-normal-48.argb");
-const PX_OFFLINE_22: &[u8] = include_bytes!("../../../resources/icons/tray-offline-22.argb");
-const PX_OFFLINE_48: &[u8] = include_bytes!("../../../resources/icons/tray-offline-48.argb");
-
-fn pixmap(data: &'static [u8], size: i32) -> ksni::Icon {
+/// 托盘图标从运行时资源目录读取，不再 include_bytes! 编进二进制。
+fn pixmap(rel: &str, size: i32) -> ksni::Icon {
+    let path = mta_rs_core::resources::resource(rel);
+    let data = match std::fs::read(&path) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!("托盘图标读取失败({e})，显示空图标: {}", path.display());
+            Vec::new()
+        }
+    };
     ksni::Icon {
         width: size,
         height: size,
-        data: data.to_vec(),
+        data,
     }
 }
 
@@ -57,13 +61,13 @@ impl MtaTray {
     fn pixmaps(&self) -> Vec<ksni::Icon> {
         if self.st.attention {
             vec![
-                pixmap(PX_OFFLINE_22, 22),
-                pixmap(PX_OFFLINE_48, 48),
+                pixmap("icons/tray-offline-22.argb", 22),
+                pixmap("icons/tray-offline-48.argb", 48),
             ]
         } else {
             vec![
-                pixmap(PX_NORMAL_22, 22),
-                pixmap(PX_NORMAL_48, 48),
+                pixmap("icons/tray-normal-22.argb", 22),
+                pixmap("icons/tray-normal-48.argb", 48),
             ]
         }
     }

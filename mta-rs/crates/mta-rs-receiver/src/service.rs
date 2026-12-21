@@ -358,7 +358,7 @@ pub async fn run(
 
     let had_p2p = !p2p_tasks.is_empty();
     if force_shutdown {
-        force_cleanup(
+        receive_shutdown(
             &hub,
             &cancel_flag,
             &wss_active,
@@ -543,7 +543,7 @@ async fn cleanup_runtime(
 
 /// 立即清理路径（CLI Ctrl-C / GUI 需要时也可发送 `Command::ForceShutdown`）。
 /// 已进入 WSS 阶段时先发拒绝信号（type=3）再断开发送端 BLE；否则直接中止会话并清理资源。
-async fn force_cleanup(
+async fn receive_shutdown(
     hub: &DecisionHub,
     cancel_flag: &Arc<AtomicBool>,
     wss_active: &Arc<AtomicUsize>,
@@ -718,8 +718,13 @@ async fn wait_bluetooth(conn: &zbus::Connection, events: &Sender<Event>) -> Resu
     }
 }
 
+fn adapter_path() -> Option<String> {
+    mta_rs_io::bluez::adapter_path().ok()
+}
+
 async fn adapter_power_state(conn: &zbus::Connection) -> Option<String> {
-    let proxy = zbus::Proxy::new(conn, "org.bluez", "/org/bluez/hci0", "org.bluez.Adapter1")
+    let adapter = adapter_path()?;
+    let proxy = zbus::Proxy::new(conn, "org.bluez", adapter, "org.bluez.Adapter1")
         .await
         .ok()?;
     proxy.get_property::<String>("PowerState").await.ok()
@@ -727,10 +732,11 @@ async fn adapter_power_state(conn: &zbus::Connection) -> Option<String> {
 
 /// 读 LEAdvertisingManager1.ActiveInstances。
 async fn advertising_instances(conn: &zbus::Connection) -> Option<u16> {
+    let adapter = adapter_path()?;
     let proxy = zbus::Proxy::new(
         conn,
         "org.bluez",
-        "/org/bluez/hci0",
+        adapter,
         "org.bluez.LEAdvertisingManager1",
     )
     .await
@@ -742,7 +748,7 @@ async fn advertising_instances(conn: &zbus::Connection) -> Option<u16> {
         .map(u16::from)
 }
 
-/// 订阅 `/org/bluez/hci0` 上 `org.freedesktop.DBus.Properties.PropertiesChanged`。
+/// 订阅适配器（动态发现，如 `/org/bluez/hci1`）上 `org.freedesktop.DBus.Properties.PropertiesChanged`。
 ///
 /// 只关心两类属性：
 /// - `org.bluez.Adapter1` 的 `Powered` / `PowerState`（蓝牙总开关）
@@ -841,9 +847,10 @@ async fn watch_bluez(
 async fn properties_changed_stream(
     conn: &zbus::Connection,
 ) -> Result<zbus::fdo::PropertiesChangedStream> {
+    let adapter = adapter_path().ok_or_else(|| anyhow::anyhow!("找不到蓝牙适配器"))?;
     let proxy = PropertiesProxy::builder(conn)
         .destination("org.bluez")?
-        .path("/org/bluez/hci0")?
+        .path(adapter)?
         .build()
         .await?;
     Ok(proxy.receive_properties_changed().await?)

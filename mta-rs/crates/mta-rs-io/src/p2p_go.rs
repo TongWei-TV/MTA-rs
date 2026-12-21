@@ -30,6 +30,10 @@ pub struct GroupInfo {
     pub psk: String,
     /// AP/P2P 接口自身的 MAC（接收端按 BSSID 精确连接）。
     pub mac: String,
+    /// 主接口 P2P Device Address（Android P2P fast-connect 按此找 peer）。
+    /// 仅 root helper 建组时与 BSSID 不同；本地建组/AP 模式回退为与 mac 相同。
+    /// 用于"先 BSSID、失败后重发 p2p_dev_addr"的凭据重发策略。
+    pub p2p_dev_addr: String,
     /// 本机热点 IP（NM shared 默认 10.42.0.1）。
     pub ip: String,
     /// 热点接口名（AP 模式就是物理网卡，如 wlp2s0）。
@@ -73,14 +77,22 @@ pub struct P2pCapability {
     /// `None` = 无法探测（没有 `iw` 或没有无线网卡）。
     pub supports_p2p: Option<bool>,
     /// 当前进程是否有权配置组接口（root 或 CAP_NET_ADMIN）。
-    /// 真 P2P GO 需要 `ip link set up` / 配地址 / dnsmasq，没有权限时提前判定不可用。
+    /// 仅用于判断 helper 不可用时的本地回退 `start_p2p_group` 是否可行；
+    /// 真 GO 主路径走 root helper（D-Bus CreateGroup），不依赖此字段。
     pub can_configure_network: bool,
 }
 
 impl P2pCapability {
-    /// 是否可以使用真正的 P2P GO（硬件支持 + 有网络配置权限）。
+    /// 是否可以使用真正的 P2P GO（只看硬件是否支持）。
+    ///
+    /// 真 GO 由 root helper（`p2p_helper::create_group`，D-Bus `CreateGroup`）
+    /// 建立，本进程不需要 CAP_NET_ADMIN；只有 helper 不可用时的本地回退
+    /// `start_p2p_group` 才需要网络配置权限，而那条路径的失败由发送服务在
+    /// 运行时处理（helper → 本地 → AP 回退，见 sender/service.rs::run_inner）。
+    /// 因此这里只看硬件能力，与 CLI 发送路径一致——CLI 没有前置权限门控，
+    /// 直接把建网决定交给后端。
     pub fn can_use_p2p(&self) -> bool {
-        self.supports_p2p == Some(true) && self.can_configure_network
+        self.supports_p2p == Some(true)
     }
 
     /// 不支持/未知 P2P 时，用户必须显式开启「用普通 AP 冒充」才能继续。
@@ -105,9 +117,10 @@ impl P2pCapability {
                  为避免误导，默认不按标准 P2P 流程发送。"
             ),
             (Some(ifname), Some(true)) if !self.can_configure_network => format!(
-                "无线网卡 {ifname} 支持 Wi-Fi Direct，但当前进程没有网络配置权限（root 或 CAP_NET_ADMIN）。\n\n\
-                 真 P2P GO 需要拉起组接口、配置 192.168.49.1/24 并启动 DHCP，\
-                 普通用户权限下无法完成。"
+                "无线网卡 {ifname} 支持 Wi-Fi Direct，但当前进程没有网络配置权限。\n\n\
+                 真 P2P GO 由 root helper（D-Bus CreateGroup）建立，通常无需本进程权限；\
+                 仅当 helper 不可用、回退到本地建组时才需要配置接口与 DHCP 的权限，\
+                 此时发送服务会在运行时按回退链处理。"
             ),
             _ => "没有找到可用的无线网卡，无法发送文件。".to_string(),
         }
@@ -547,6 +560,7 @@ fn synthetic_group_for_capture(ifname: &str) -> GroupInfo {
         ssid: "DIRECT-MTA-CAPTURE".into(),
         psk: "12345678".into(),
         mac: "00:11:22:33:44:55".into(),
+        p2p_dev_addr: "00:11:22:33:44:55".into(),
         ip: "192.168.137.1".into(),
         ifname: format!("p2p-{ifname}-0"),
         freq: 2412,
@@ -616,6 +630,8 @@ pub async fn prepare_group(ifname: &str) -> GroupInfo {
                 id: updated.id,
                 ssid: updated.ssid,
                 psk: updated.psk,
+                // 本地路径无独立 P2P 地址，重发时两种 mac 一致（回退行为）。
+                p2p_dev_addr: updated.nic.mac.clone(),
                 mac: updated.nic.mac,
                 ip: "10.42.0.1".into(),
                 ifname: ifname.to_string(),
@@ -654,6 +670,8 @@ pub async fn prepare_group(ifname: &str) -> GroupInfo {
         id,
         ssid,
         psk,
+        // 本地路径无独立 P2P 地址，重发时两种 mac 一致（回退行为）。
+        p2p_dev_addr: mac.clone(),
         mac,
         ip: "10.42.0.1".into(),
         ifname: ifname.to_string(),

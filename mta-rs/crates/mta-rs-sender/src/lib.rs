@@ -6,4 +6,4 @@ pub mod service;
 
 pub use mta_rs_core::*;
 pub use mta_rs_io::*;
-pub use service::{Event, SendJob};
+pub use service::{Event, SendControl, SendJob};

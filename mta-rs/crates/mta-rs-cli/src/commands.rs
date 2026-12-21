@@ -13,7 +13,7 @@ use std::time::Duration;
 use mta_rs_core::config;
 use mta_rs_io::SessionEvent;
 use mta_rs_receiver::{service as recv_service, Command, Config as RecvConfig, Event as RecvEvent};
-use mta_rs_sender::{service as send_service, Event as SendEvent, SendJob};
+use mta_rs_sender::{service as send_service, Event as SendEvent, SendControl, SendJob};
 
 type Opts = HashMap<String, Option<String>>;
 
@@ -316,11 +316,26 @@ pub fn send(files: &[String], opts: &Opts) -> Result<()> {
     let scan = mta_rs_io::scan::spawn_scan_continuous(mta_rs_io::system_device_name());
     let shutdown = Arc::new(AtomicBool::new(false));
     let cancel = Arc::new(AtomicBool::new(false));
+    let current_control: Arc<std::sync::Mutex<Option<SendControl>>> =
+        Arc::new(std::sync::Mutex::new(None));
     let ctrlc_shutdown = shutdown.clone();
-    let ctrlc_cancel = cancel.clone();
+    let ctrlc_control = current_control.clone();
     let _ = ctrlc::set_handler(move || {
         ctrlc_shutdown.store(true, Ordering::SeqCst);
-        ctrlc_cancel.store(true, Ordering::SeqCst);
+        let control = ctrlc_control
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(control) = control {
+            // 取消动作需要在发送线程停止前完成；在信号线程里用一次性 runtime
+            // 调用后端接口，CLI 不自行处理 WS/BLE。
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                rt.block_on(control.send_cancel());
+            }
+        }
     });
 
     let cfg = config::load();
@@ -370,14 +385,15 @@ pub fn send(files: &[String], opts: &Opts) -> Result<()> {
         };
         let (tx, rx) = unbounded::<SendEvent>();
         let handle = send_service::spawn(job, tx);
+        if let Ok(mut slot) = current_control.lock() {
+            *slot = Some(handle.control());
+        }
 
         // 事件循环直到 Finished
         let mut completed = false;
-        let mut ble_attempted = false;
         while let Ok(ev) = rx.recv_blocking() {
             match ev {
                 SendEvent::Preparing { device, mode } => {
-                    ble_attempted = true;
                     println!("[准备] {device} 模式={}", mode.label())
                 }
                 SendEvent::WaitingReceiver { port, ip, ssid, psk, .. } => {
@@ -399,11 +415,11 @@ pub fn send(files: &[String], opts: &Opts) -> Result<()> {
             }
         }
         let _ = handle.join();
+        if let Ok(mut slot) = current_control.lock() {
+            *slot = None;
+        }
 
         if shutdown.load(Ordering::SeqCst) || !completed {
-            if ble_attempted {
-                disconnect_ble(&device.address);
-            }
             break;
         }
 
@@ -417,11 +433,6 @@ pub fn send(files: &[String], opts: &Opts) -> Result<()> {
                 Some("n") | Some("N") | Some("no") | Some("NO")
             );
 
-        // 不论退出还是继续，都先断开本次已建立的 BLE 连接，避免进程退出后
-        // 残留连接，或继续发送时复用已完成的蓝牙连接。
-        if ble_attempted {
-            disconnect_ble(&device.address);
-        }
         if !continue_send {
             break;
         }
@@ -430,43 +441,6 @@ pub fn send(files: &[String], opts: &Opts) -> Result<()> {
 
     scan.stop();
     Ok(())
-}
-
-/// 显式断开本次发送建立的 BLE 连接（BlueZ 的 D-Bus 会话退出后连接可能残留）。
-fn disconnect_ble(address: &str) {
-    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("[BLE] 创建断开连接 runtime 失败: {e}");
-            return;
-        }
-    };
-    rt.block_on(async {
-        match tokio::time::timeout(
-            Duration::from_secs(3),
-            tokio::process::Command::new("bluetoothctl")
-                .args(["disconnect", address])
-                .output(),
-        )
-        .await
-        {
-            Ok(Ok(out)) => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                if out.status.success() {
-                    println!("[BLE] 已断开发送端连接 {address}");
-                } else {
-                    eprintln!(
-                        "[BLE] 断开发送端连接失败: {}{}",
-                        stdout.trim(),
-                        stderr.trim()
-                    );
-                }
-            }
-            Ok(Err(e)) => eprintln!("[BLE] 执行 bluetoothctl 失败: {e}"),
-            Err(_) => eprintln!("[BLE] 断开发送端连接超时（3s）"),
-        }
-    });
 }
 
 /// 从常驻扫描控制器里选设备。

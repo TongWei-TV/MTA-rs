@@ -28,7 +28,6 @@ pub const CHAR_STATUS_PATH: &str = "/org/mta/app/service0/char0";
 pub const CHAR_P2P_PATH: &str = "/org/mta/app/service0/char1";
 
 const BLUEZ: &str = "org.bluez";
-const ADAPTER: &str = "/org/bluez/hci0";
 const GATT_MANAGER_IFACE: &str = "org.bluez.GattManager1";
 
 fn path(p: &str) -> OwnedObjectPath {
@@ -259,7 +258,8 @@ pub struct GattGuard {
 
 impl GattGuard {
     pub async fn unregister(&self) -> Result<()> {
-        let proxy = zbus::Proxy::new(&self.conn, BLUEZ, ADAPTER, GATT_MANAGER_IFACE).await?;
+        let adapter = crate::bluez::adapter_path()?;
+        let proxy = zbus::Proxy::new(&self.conn, BLUEZ, adapter, GATT_MANAGER_IFACE).await?;
         let app = path(APP_PATH);
         let r: Result<(), zbus::Error> = proxy
             .call("UnregisterApplication", &(app,))
@@ -323,7 +323,8 @@ pub async fn register_gatt(
         .context("导出 CHAR_P2P 失败")?;
 
     // 2. 注册到 BlueZ
-    let proxy = zbus::Proxy::new(conn, BLUEZ, ADAPTER, GATT_MANAGER_IFACE)
+    let adapter = crate::bluez::adapter_path()?;
+    let proxy = zbus::Proxy::new(conn, BLUEZ, adapter, GATT_MANAGER_IFACE)
         .await
         .context("创建 GattManager1 代理失败")?;
     let options: HashMap<String, OwnedValue> = HashMap::new();

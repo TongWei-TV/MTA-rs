@@ -72,7 +72,7 @@ fn request_body(files: &[FileMeta], total: u64) -> String {
 }
 
 /// 手机请求发送文件。
-pub fn request(app: &gtk::Application, task_id: &str, files: &[FileMeta], total: u64, auto: bool) {
+pub fn request(app: &adw::Application, task_id: &str, files: &[FileMeta], total: u64, auto: bool) {
     let n = gio::Notification::new("收到文件");
     let mut body = request_body(files, total);
     if auto {
@@ -97,7 +97,7 @@ pub fn request(app: &gtk::Application, task_id: &str, files: &[FileMeta], total:
 }
 
 /// 传输开始通知：只发一次，带"取消传输"按钮，不随每次进度刷新重弹。
-pub fn transfer_started(app: &gtk::Application, task_id: &str, sender: Option<&str>) {
+pub fn transfer_started(app: &adw::Application, task_id: &str, sender: Option<&str>) {
     let n = gio::Notification::new("正在接收文件");
     let body = match sender {
         Some(s) if !s.is_empty() => format!("来自 {s} · 点击进度或托盘查看状态"),
@@ -117,7 +117,7 @@ pub fn transfer_started(app: &gtk::Application, task_id: &str, sender: Option<&s
 /// 进度更新只更新通知 body，不重新弹横幅（同 id 更新 GNOME 仍会重弹，
 /// 所以调用方只在开始发一次 transfer_started，后续进度只走托盘）。
 #[allow(dead_code)]
-pub fn progress(app: &gtk::Application, task_id: &str, transferred: u64, total: u64) {
+pub fn progress(app: &adw::Application, task_id: &str, transferred: u64, total: u64) {
     let n = gio::Notification::new("正在接收文件");
     let pct = if total > 0 { (transferred.saturating_mul(100) / total).min(100) } else { 0 };
     let body = if total > 0 {
@@ -132,7 +132,7 @@ pub fn progress(app: &gtk::Application, task_id: &str, transferred: u64, total: 
     app.send_notification(Some(&transfer_progress_id(task_id)), &n);
 }
 
-pub fn saved(app: &gtk::Application, task_id: &str, files: &[std::path::PathBuf], dir: &std::path::Path) {
+pub fn saved(app: &adw::Application, task_id: &str, files: &[std::path::PathBuf], dir: &std::path::Path) {
     let n = gio::Notification::new("接收完成");
     let total: u64 = files
         .iter()
@@ -151,7 +151,7 @@ pub fn saved(app: &gtk::Application, task_id: &str, files: &[std::path::PathBuf]
     send_result(app, task_id, &n);
 }
 
-pub fn failed(app: &gtk::Application, task_id: &str, reason: &str) {
+pub fn failed(app: &adw::Application, task_id: &str, reason: &str) {
     let n = gio::Notification::new("接收失败");
     let mut body = reason.to_string();
     if body.chars().count() > 300 {
@@ -164,7 +164,7 @@ pub fn failed(app: &gtk::Application, task_id: &str, reason: &str) {
 }
 
 /// 文件未收齐（type=2）的增强通知：本项目作为接收端/发送端都显示。
-pub fn incomplete(app: &gtk::Application, task_id: &str, detail: &str) {
+pub fn incomplete(app: &adw::Application, task_id: &str, detail: &str) {
     let n = gio::Notification::new("文件未收齐");
     n.set_body(Some(detail));
     n.set_priority(gio::NotificationPriority::High);
@@ -173,7 +173,7 @@ pub fn incomplete(app: &gtk::Application, task_id: &str, detail: &str) {
 }
 
 /// 本机用户主动取消接收（进度通知的"取消传输"按钮）的通知。
-pub fn cancelled_by_user(app: &gtk::Application, task_id: &str) {
+pub fn cancelled_by_user(app: &adw::Application, task_id: &str) {
     let n = gio::Notification::new("已取消接收");
     n.set_body(Some("已通知发送端停止传输"));
     n.set_priority(gio::NotificationPriority::Normal);
@@ -183,7 +183,7 @@ pub fn cancelled_by_user(app: &gtk::Application, task_id: &str) {
 
 /// 对端以 type=3 终止传输（no response / user interrupt / user refuse）的增强通知。
 /// 不报"接收完成"——真机接收端的 normalExit 误报行为不照搬。
-pub fn peer_terminated(app: &gtk::Application, task_id: &str, reason: &str) {
+pub fn peer_terminated(app: &adw::Application, task_id: &str, reason: &str) {
     let title = match reason {
         "no response" => "对方无响应",
         "user interrupt" => "对方已取消接收",
@@ -197,23 +197,23 @@ pub fn peer_terminated(app: &gtk::Application, task_id: &str, reason: &str) {
     send_result(app, task_id, &n);
 }
 
-pub fn withdraw(app: &gtk::Application, task_id: &str) {
+pub fn withdraw(app: &adw::Application, task_id: &str) {
     app.withdraw_notification(&transfer_id(task_id));
 }
 
 /// 撤回进度/结果通知（取消传输时调用）。
-pub fn withdraw_progress(app: &gtk::Application, task_id: &str) {
+pub fn withdraw_progress(app: &adw::Application, task_id: &str) {
     app.withdraw_notification(&transfer_progress_id(task_id));
 }
 
 /// 发送"结果"通知：先撤回同 id 的进度通知，再 send，确保 GNOME 弹出新横幅。
-fn send_result(app: &gtk::Application, task_id: &str, n: &gio::Notification) {
+fn send_result(app: &adw::Application, task_id: &str, n: &gio::Notification) {
     let id = transfer_progress_id(task_id);
     app.withdraw_notification(&id);
     app.send_notification(Some(&id), n);
 }
 
-pub fn text(app: &gtk::Application, task_id: &str, text: &str) {
+pub fn text(app: &adw::Application, task_id: &str, text: &str) {
     let n = gio::Notification::new("收到文本");
     let mut body: String = text.chars().take(400).collect();
     if text.chars().count() > 400 {
@@ -234,7 +234,7 @@ pub fn text(app: &gtk::Application, task_id: &str, text: &str) {
     app.send_notification(Some(&id), &n);
 }
 
-pub fn startup_error(app: &gtk::Application, message: &str) {
+pub fn startup_error(app: &adw::Application, message: &str) {
     let n = gio::Notification::new("MTA 互传启动失败");
     let mut body = message.to_string();
     if body.chars().count() > 300 {
@@ -249,7 +249,7 @@ pub fn startup_error(app: &gtk::Application, message: &str) {
 /// 广播注册失败/蓝牙广播丢失：带「重置蓝牙」操作按钮的系统通知。
 /// 点按钮走 app.reset-bluetooth action（root helper + polkit 授权，
 /// 优先只清理本应用残留，必要时重启蓝牙服务）。
-pub fn bluetooth_retry_notification(app: &gtk::Application, title: &str, body: &str) {
+pub fn bluetooth_retry_notification(app: &adw::Application, title: &str, body: &str) {
     let n = gio::Notification::new(title);
     n.set_body(Some(body));
     n.set_priority(gio::NotificationPriority::High);
@@ -258,12 +258,12 @@ pub fn bluetooth_retry_notification(app: &gtk::Application, title: &str, body: &
     app.send_notification(Some("mta-bt-reset"), &n);
 }
 
-pub fn adv_restored(app: &gtk::Application) {
+pub fn adv_restored(app: &adw::Application) {
     app.withdraw_notification("mta-bt-reset");
 }
 
 /// 退出/关机前清掉可能残留的错误通知。
-pub fn withdraw_all(app: &gtk::Application) {
+pub fn withdraw_all(app: &adw::Application) {
     for id in [
         "mta-error",
         "mta-ble",
@@ -276,12 +276,12 @@ pub fn withdraw_all(app: &gtk::Application) {
     }
 }
 
-pub fn ble_restored(app: &gtk::Application) {
+pub fn ble_restored(app: &adw::Application) {
     app.withdraw_notification("mta-ble");
     app.withdraw_notification("mta-bt-reset");
 }
 
-pub fn bluetooth_blocked(app: &gtk::Application) {
+pub fn bluetooth_blocked(app: &adw::Application) {
     let n = gio::Notification::new("蓝牙被 GNOME 软阻塞");
     n.set_body(Some(
         "接收服务需要蓝牙。点「解锁蓝牙」会自动打开（走 GNOME，不需要 root 密码）。",
@@ -293,12 +293,12 @@ pub fn bluetooth_blocked(app: &gtk::Application) {
     app.send_notification(Some("mta-bt"), &n);
 }
 
-pub fn bluetooth_unblocked(app: &gtk::Application) {
+pub fn bluetooth_unblocked(app: &adw::Application) {
     app.withdraw_notification("mta-bt");
 }
 
 /// 蓝牙重置失败：提示用户仍需手动执行。
-pub fn bluetooth_reset_failed(app: &gtk::Application, reason: &str) {
+pub fn bluetooth_reset_failed(app: &adw::Application, reason: &str) {
     let n = gio::Notification::new("重置蓝牙失败");
     let mut body = reason.to_string();
     if body.chars().count() > 300 {
@@ -311,7 +311,7 @@ pub fn bluetooth_reset_failed(app: &gtk::Application, reason: &str) {
     app.send_notification(Some("mta-bt-error"), &n);
 }
 
-pub fn unblock_failed(app: &gtk::Application, reason: &str) {
+pub fn unblock_failed(app: &adw::Application, reason: &str) {
     let n = gio::Notification::new("解锁蓝牙失败");
     let mut body = reason.to_string();
     if body.chars().count() > 300 {
@@ -330,15 +330,16 @@ fn send_id() -> &'static str {
     "mta-send"
 }
 
-pub fn send_started(app: &gtk::Application, device: &str, count: usize) {
+pub fn send_started(app: &adw::Application, device: &str, count: usize) {
     let n = gio::Notification::new("正在发送文件");
     n.set_body(Some(&format!("目标 {device} · {count} 个文件 · 正在建立 P2P 连接…")));
     n.set_priority(gio::NotificationPriority::Normal);
     n.set_icon(&themed(APP_ID));
+    n.add_button("取消发送", "app.cancel-send");
     app.send_notification(Some(send_id()), &n);
 }
 
-pub fn send_progress(app: &gtk::Application, device: &str, pct: u8, done: u64, total: u64) {
+pub fn send_progress(app: &adw::Application, device: &str, pct: u8, done: u64, total: u64) {
     let n = gio::Notification::new("正在发送文件");
     n.set_body(Some(&format!(
         "{device} · {pct}% · {} / {}",
@@ -347,10 +348,11 @@ pub fn send_progress(app: &gtk::Application, device: &str, pct: u8, done: u64, t
     )));
     n.set_priority(gio::NotificationPriority::Normal);
     n.set_icon(&themed(APP_ID));
+    n.add_button("取消发送", "app.cancel-send");
     app.send_notification(Some(send_id()), &n);
 }
 
-pub fn send_completed(app: &gtk::Application, device: &str) {
+pub fn send_completed(app: &adw::Application, device: &str) {
     let n = gio::Notification::new("发送完成");
     n.set_body(Some(&format!("{device} 已确认接收全部文件")));
     n.set_priority(gio::NotificationPriority::Urgent);
@@ -358,7 +360,30 @@ pub fn send_completed(app: &gtk::Application, device: &str) {
     app.send_notification(Some(send_id()), &n);
 }
 
-pub fn send_failed(app: &gtk::Application, reason: &str) {
+/// 在途发送任务状态转入通知（面板刷新/关闭时调用）：带取消按钮。
+pub fn send_in_background(app: &adw::Application, device: &str, detail: &str) {
+    let n = gio::Notification::new("正在发送文件");
+    let mut body = if device.is_empty() {
+        "发送任务仍在后台进行".to_string()
+    } else {
+        format!("目标 {device}")
+    };
+    if !detail.is_empty() {
+        body.push_str(&format!(" · {detail}"));
+    }
+    n.set_body(Some(&body));
+    n.set_priority(gio::NotificationPriority::Normal);
+    n.set_icon(&themed(APP_ID));
+    n.add_button("取消发送", "app.cancel-send");
+    app.send_notification(Some(send_id()), &n);
+}
+
+/// 撤销「正在发送文件」通知（用户点取消发送时调用）。
+pub fn withdraw_send(app: &adw::Application) {
+    app.withdraw_notification(send_id());
+}
+
+pub fn send_failed(app: &adw::Application, reason: &str) {
     let n = gio::Notification::new("发送失败");
     let mut body = reason.to_string();
     if body.chars().count() > 300 {

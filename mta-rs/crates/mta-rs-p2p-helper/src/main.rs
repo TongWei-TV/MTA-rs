@@ -13,7 +13,7 @@
 //!   name=io.github.mta_rs.P2PHelper
 //!   path=/io/github/mta_rs/P2PHelper
 //!   iface=io.github.mta_rs.P2PHelper
-//!     CreateGroup(ifname, ssid, psk, band) -> (bssid, actual_freq)
+//!     CreateGroup(ifname, ssid, psk, band) -> (bssid, p2p_dev_addr, actual_freq)
 //!       band=2/5 表示只要求 2.4GHz/5GHz 频段，具体信道由 wpa_supplicant 选；
 //!       actual_freq 是从 wpa_cli status 的 freq= 读出的实际 MHz。
 //!     DestroyGroup() -> ()
@@ -49,14 +49,16 @@ struct P2pHelper {
 #[interface(name = "io.github.mta_rs.P2PHelper")]
 impl P2pHelper {
     /// 建组：unmanaged → 独立 supplicant → persistent 建 GO → 配 IP/DHCP。
-    /// 返回 (bssid, actual_freq)；SSID/PSK 就是传入值。
+    /// 返回 (bssid, p2p_dev_addr, actual_freq)；SSID/PSK 就是传入值。
+    /// bssid 用于普通 Wi-Fi 按 BSSID 精确连接；p2p_dev_addr 用于 Android
+    /// P2P fast-connect（WifiP2pManager.connect(deviceAddress) 认主接口 P2P 地址）。
     async fn create_group(
         &self,
         ifname: String,
         ssid: String,
         psk: String,
         band: u32,
-    ) -> zbus::fdo::Result<(String, u32)> {
+    ) -> zbus::fdo::Result<(String, String, u32)> {
         let s = self
             .create_group_inner(&ifname, &ssid, &psk, band)
             .await
@@ -83,7 +85,7 @@ impl P2pHelper {
         ssid: &str,
         psk: &str,
         band: u32,
-    ) -> Result<(String, u32)> {
+    ) -> Result<(String, String, u32)> {
         let r = self.create_group_body(ifname, ssid, psk, band).await;
         if r.is_err() {
             // 5GHz 失败后发送端会立刻以 2.4GHz 重试；先完整拆掉半成品，
@@ -101,7 +103,7 @@ impl P2pHelper {
         ssid: &str,
         psk: &str,
         band: u32,
-    ) -> Result<(String, u32)> {
+    ) -> Result<(String, String, u32)> {
         // 自愈：发现残留会话先清理（上次发送异常/应用崩溃可能没调 DestroyGroup）
         if self.state.lock().unwrap().supplicant_pid.is_some() {
             warn!("[HELPER] 发现残留 P2P GO 会话，先自动清理");
@@ -323,10 +325,9 @@ impl P2pHelper {
             "[HELPER] GO 就绪: {group_ifname} ssid={ssid} psk={psk} bssid={bssid} p2p_dev_addr={p2p_dev_addr} freq={actual_freq}"
         );
         spawn_station_monitor(group_ifname.clone());
-        // 返回 p2p_device_address（主接口 P2P 地址）作为写入 P2pInfo.mac 的值：
-        // Android P2P fast-connect 用 WifiP2pManager.connect(deviceAddress) 按 peer 列表里的
-        // P2P Device Address 找目标，填 group BSSID（+2）会 p2p_connect 找不到 peer、秒断。
-        Ok((p2p_dev_addr, actual_freq))
+        // 同时返回 BSSID 与 p2p_device_address，供发送端按"先 BSSID、失败后
+        // p2p_dev_addr"策略重发凭据：魅族17 用 BSSID 连、红米用 P2P 地址连。
+        Ok((bssid, p2p_dev_addr, actual_freq))
     }
 
     async fn destroy_group_inner(&self) -> Result<()> {

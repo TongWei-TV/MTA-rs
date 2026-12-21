@@ -8,7 +8,7 @@
 //! 5. 接收端发 `action:<n>:status`，本机回 ACK 并结束会话。
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
@@ -40,6 +40,85 @@ pub struct SenderConfig {
     pub port: u16,
     /// 用户取消发送：置位后先发 `status type=3 reason="user refuse"`，确认写出再收尾。
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// WSS 清理命令：由发送服务在取消/收尾时发给活动 WS 会话。
+pub enum WsCleanupCommand {
+    UserRefuse { ack: tokio::sync::oneshot::Sender<()> },
+}
+
+/// 发送服务经 `SendControl::cleanup` 调用的 WSS 清理句柄。
+#[derive(Clone)]
+pub struct WsCleanup {
+    tx: async_channel::Sender<WsCleanupCommand>,
+    active: Arc<AtomicBool>,
+}
+
+/// 交给 `run_session_with_cleanup` / `handle_ws` 的接收端。
+#[derive(Clone)]
+pub struct WsCleanupReceiver {
+    rx: async_channel::Receiver<WsCleanupCommand>,
+    active: Arc<AtomicBool>,
+}
+
+struct WsCleanupActive(Arc<AtomicBool>);
+impl Drop for WsCleanupActive {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+impl WsCleanupReceiver {
+    fn activate(&self) -> WsCleanupActive {
+        self.active.store(true, Ordering::SeqCst);
+        WsCleanupActive(self.active.clone())
+    }
+
+    async fn recv(&self) -> Result<WsCleanupCommand, async_channel::RecvError> {
+        self.rx.recv().await
+    }
+}
+
+/// 建立 WSS 清理通道：服务持有发送端，传输层持有接收端。
+pub fn cleanup_channel() -> (WsCleanup, WsCleanupReceiver) {
+    let (tx, rx) = async_channel::unbounded();
+    let active = Arc::new(AtomicBool::new(false));
+    (
+        WsCleanup {
+            tx,
+            active: active.clone(),
+        },
+        WsCleanupReceiver { rx, active },
+    )
+}
+
+impl WsCleanup {
+    /// WSS 会话是否已开始（握手完成并进入收发循环）。
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    /// 让活动 WS 会话发送 `status type=3 reason="user refuse"` 并等待写出完成。
+    pub async fn send_user_refuse(&self) {
+        if !self.active.load(Ordering::SeqCst) {
+            return;
+        }
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        if self
+            .tx
+            .send(WsCleanupCommand::UserRefuse { ack: ack_tx })
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if tokio::time::timeout(std::time::Duration::from_secs(2), ack_rx)
+            .await
+            .is_err()
+        {
+            warn!("[SEND] 等待 WS 写出 user refuse 超时，继续清理");
+        }
+    }
 }
 
 /// 会话事件：上报 UI（进度/完成/失败）。
@@ -335,6 +414,29 @@ pub async fn run_session(
     config: SenderConfig,
     events: async_channel::Sender<SenderEvent>,
 ) -> Result<()> {
+    run_session_with_signal(prepared, config, events, None).await
+}
+
+/// 与 [`run_session`] 相同；可选在接收端发起 `/websocket` 请求时发出一次通知，
+/// 供发送服务提前释放已无用的 BLE/GATT 连接。
+pub async fn run_session_with_signal(
+    prepared: PreparedSession,
+    config: SenderConfig,
+    events: async_channel::Sender<SenderEvent>,
+    ws_connected: Option<tokio::sync::watch::Sender<bool>>,
+) -> Result<()> {
+    run_session_with_cleanup(prepared, config, events, ws_connected, None).await
+}
+
+/// 与 `run_session_with_signal` 相同，并允许由发送服务的 `SendControl::cleanup`
+/// 发送 `user refuse` 清理帧。
+pub async fn run_session_with_cleanup(
+    prepared: PreparedSession,
+    config: SenderConfig,
+    events: async_channel::Sender<SenderEvent>,
+    ws_connected: Option<tokio::sync::watch::Sender<bool>>,
+    ws_cleanup: Option<WsCleanupReceiver>,
+) -> Result<()> {
     let PreparedSession {
         listener,
         acceptor,
@@ -404,6 +506,8 @@ pub async fn run_session(
                 let done_tx = done_tx.clone();
                 let dl_tx = dl_tx.clone();
                 let ws_active = ws_active.clone();
+                let ws_connected = ws_connected.clone();
+                let ws_cleanup = ws_cleanup.clone();
                 tokio::spawn(async move {
                     let mut stream = match acceptor.accept(tcp).await {
                         Ok(s) => s,
@@ -425,11 +529,17 @@ pub async fn run_session(
                     info!("[SEND] HTTP {first_line}");
                     if first_line.starts_with("GET /websocket") {
                         ws_active.store(true, std::sync::atomic::Ordering::SeqCst);
+                        if let Some(tx) = &ws_connected {
+                            if !*tx.borrow() {
+                                let _ = tx.send(true);
+                            }
+                        }
                         let outcome = match handle_ws(
                             &mut stream,
                             &request,
                             &config,
                             &events,
+                            ws_cleanup,
                         )
                         .await
                         {
@@ -482,8 +592,10 @@ async fn handle_ws(
     request: &str,
     config: &SenderConfig,
     events: &async_channel::Sender<SenderEvent>,
+    mut cleanup_rx: Option<WsCleanupReceiver>,
 ) -> Result<SessionOutcome> {
     ws_handshake(stream, request).await?;
+    let _cleanup_active = cleanup_rx.as_ref().map(|c| c.activate());
     let mut protocol = SenderProtocol::new();
     if let Step::SendVersion { raw, .. } = protocol.start() {
         // ===== [CAP] 采集点：本机主动发出的第一条 WS 消息 =====
@@ -500,11 +612,9 @@ async fn handle_ws(
     let mut last_rx = tokio::time::Instant::now();
 
     loop {
-        // 用户取消：按拆包规则先发 type=3 reason="user refuse"，确认写出后再收尾。
-        if config
-            .cancel
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+        // 兼容未接入 SendControl 的调用方：无清理通道时仍由 WS 任务自行发取消帧；
+        // 发送服务路径由 SendControl::cleanup 发 UserRefuse 命令统一处理。
+        if cleanup_rx.is_none() && config.cancel.load(Ordering::SeqCst) {
             if let Some(tid) = task_id.as_deref() {
                 let raw = protocol.make_status(tid, 3, Some("user refuse"));
                 info!("[CAP][SEND-WS-MSG] 用户取消，本机发出 status: {raw}");
@@ -539,8 +649,35 @@ async fn handle_ws(
             ));
         }
 
-        let frame =
-            tokio::time::timeout(std::time::Duration::from_secs(1), read_frame(stream)).await;
+        let cleanup_select = cleanup_rx.clone();
+        let frame = if let Some(rx) = cleanup_select {
+            tokio::select! {
+                biased;
+                cmd = rx.recv() => {
+                    match cmd {
+                        Ok(WsCleanupCommand::UserRefuse { ack }) => {
+                            if let Some(tid) = task_id.as_deref() {
+                                let raw = protocol.make_status(tid, 3, Some("user refuse"));
+                                info!("[CAP][SEND-WS-MSG] 清理：本机发出 status: {raw}");
+                                if let Err(e) = write_text(stream, &raw).await {
+                                    warn!("[SEND] 发送 user refuse 失败: {e:#}");
+                                }
+                            }
+                            let _ = stream.shutdown().await;
+                            let _ = ack.send(());
+                            return Ok(SessionOutcome::Cancelled);
+                        }
+                        Err(_) => {
+                            cleanup_rx = None;
+                            continue;
+                        }
+                    }
+                }
+                frame = tokio::time::timeout(std::time::Duration::from_secs(1), read_frame(stream)) => frame,
+            }
+        } else {
+            tokio::time::timeout(std::time::Duration::from_secs(1), read_frame(stream)).await
+        };
         let (fin, opcode, payload) = match frame {
             Err(_) => continue, // 1s 轮询：检查取消/超时
             Ok(Ok(v)) => v,

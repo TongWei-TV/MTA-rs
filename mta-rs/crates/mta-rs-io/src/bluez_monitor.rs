@@ -11,7 +11,6 @@ use zbus::zvariant::ObjectPath;
 use zbus::{interface, Connection, Proxy};
 
 const BLUEZ: &str = "org.bluez";
-const ADAPTER: &str = "/org/bluez/hci0";
 const AGENT_PATH: &str = "/org/mta/capture/agent0";
 
 /// 自动接受配对请求的 Agent（NoInputNoOutput / Just Works）。
@@ -106,9 +105,10 @@ impl Drop for AgentGuard {
 /// 监听适配器属性（Discoverable / Pairable / Powered）变化，
 /// 用与 service.rs 相同的 PropertiesProxy（已验证可用）。
 pub async fn monitor_bluez_events(conn: Connection) -> Result<()> {
+    let adapter = crate::bluez::adapter_path()?;
     let proxy = PropertiesProxy::builder(&conn)
         .destination(BLUEZ)?
-        .path(ADAPTER)?
+        .path(adapter)?
         .build()
         .await?;
     let mut stream = proxy.receive_properties_changed().await?;

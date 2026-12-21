@@ -10,7 +10,7 @@ name = "mta_rs_gtk"
 path = "src/lib.rs"
 
 [[bin]]
-name = "mta-rs-gui"
+name = "mta-rs-gtk"
 path = "src/main.rs"
 
 [dependencies]

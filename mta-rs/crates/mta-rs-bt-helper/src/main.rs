@@ -25,7 +25,6 @@ const DBUS_PATH: &str = "/io/github/mta_rs/BluetoothReset";
 const POLKIT_ACTION: &str = "io.github.mta_rs.bluetooth_reset";
 
 const BLUEZ: &str = "org.bluez";
-const ADAPTER: &str = "/org/bluez/hci0";
 const ADV_MANAGER_IFACE: &str = "org.bluez.LEAdvertisingManager1";
 const GATT_MANAGER_IFACE: &str = "org.bluez.GattManager1";
 const ADV_PATH: &str = "/org/mta/advertisement0";
@@ -80,6 +79,27 @@ async fn on_system_bus() -> Result<zbus::Connection> {
         .context("连接系统 D-Bus 失败（bluetoothd 在跑吗？）")
 }
 
+/// 动态发现蓝牙适配器路径（扫 /sys/class/bluetooth/hciX，优先 hci0）。
+/// helper 不依赖 io crate，这里内联一份精简实现。
+fn adapter_path() -> Option<String> {
+    let mut names: Vec<String> = std::fs::read_dir("/sys/class/bluetooth")
+        .ok()?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with("hci") && n[3..].chars().all(|c| c.is_ascii_digit()))
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let chosen = if names.iter().any(|n| n == "hci0") {
+        "hci0".to_string()
+    } else {
+        names.sort();
+        names.remove(0)
+    };
+    Some(format!("/org/bluez/{chosen}"))
+}
+
 /// 分步复位：只注销本应用对象 → 检查实例 → 必要时 try-restart。
 async fn reset_inner() -> Result<String> {
     let mut steps: Vec<String> = Vec::new();
@@ -92,8 +112,10 @@ async fn reset_inner() -> Result<String> {
         }
     };
 
+    let adapter = adapter_path().unwrap_or_else(|| "/org/bluez/hci0".into());
+
     // 1. 只注销 MTA 自己的 GATT application。
-    let gatt = zbus::Proxy::new(&conn, BLUEZ, ADAPTER, GATT_MANAGER_IFACE).await;
+    let gatt = zbus::Proxy::new(&conn, BLUEZ, adapter.as_str(), GATT_MANAGER_IFACE).await;
     if let Ok(proxy) = gatt {
         let r: Result<(), zbus::Error> = proxy
             .call("UnregisterApplication", &(zbus::zvariant::ObjectPath::try_from(APP_PATH)?,))
@@ -108,7 +130,7 @@ async fn reset_inner() -> Result<String> {
     }
 
     // 2. 只注销 MTA 自己的 advertisement。
-    let adv = zbus::Proxy::new(&conn, BLUEZ, ADAPTER, ADV_MANAGER_IFACE).await;
+    let adv = zbus::Proxy::new(&conn, BLUEZ, adapter.as_str(), ADV_MANAGER_IFACE).await;
     if let Ok(proxy) = adv {
         let r: Result<(), zbus::Error> = proxy
             .call("UnregisterAdvertisement", &(zbus::zvariant::ObjectPath::try_from(ADV_PATH)?,))
@@ -146,7 +168,8 @@ async fn reset_inner() -> Result<String> {
 
 /// 读取当前广播实例数（读不到返回 None，视为 BlueZ 无响应）。
 async fn advertising_instances(conn: &zbus::Connection) -> Option<u8> {
-    let proxy = zbus::Proxy::new(conn, BLUEZ, ADAPTER, ADV_MANAGER_IFACE)
+    let adapter = adapter_path()?;
+    let proxy = zbus::Proxy::new(conn, BLUEZ, adapter, ADV_MANAGER_IFACE)
         .await
         .ok()?;
     proxy.get_property::<u8>("ActiveInstances").await.ok()

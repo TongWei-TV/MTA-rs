@@ -39,11 +39,15 @@ pub fn run() -> glib::ExitCode {
     let show_settings = std::env::args().any(|a| a == "--settings");
     // HANDLES_OPEN：文件管理器右键「用 MTA 发送」传 %F 文件时，
     // GApplication 通过 open 信号把 GFile 列表送进来，而不是 activate。
-    let app = gtk::Application::new(
-        Some(APP_ID),
-        gio::ApplicationFlags::HANDLES_OPEN,
-    );
+    // 用 AdwApplication 作为应用壳：build() 会注册启动钩子自动调用 adw_init()，
+    // 让 adw 控件获得完整的样式/类型注册（深色模式、accent、间距等）。
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_OPEN)
+        .build();
     glib::set_application_name(APP_NAME);
+
+
     app.add_main_option(
         "hidden",
         0u8.into(),
@@ -102,8 +106,71 @@ pub fn run() -> glib::ExitCode {
     app.run()
 }
 
+/// 发送状态消息：顶部文字区保持原文不变，条目内用分阶段/终态新文案。
+#[derive(Debug, Clone)]
+pub struct SendStatus {
+    /// 顶部状态行原文（保持现状不变）
+    pub top: String,
+    /// 条目内文案；None = 纯提示，不更新条目
+    pub row: Option<String>,
+    /// 终态类型；None = 非终态
+    pub terminal: Option<TerminalKind>,
+    /// 进度百分比（仅 Progress）
+    pub pct: Option<u8>,
+}
+
+/// 终态类型：决定条目内进度环的图标（✓ 绿 / ✗ 红 / 取消恢复发送前态）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalKind {
+    Success,
+    Fail,
+    Cancelled,
+}
+
+impl SendStatus {
+    /// 阶段推进：顶部原文 + 条目新文案
+    fn stage(top: impl Into<String>, row: &str) -> Self {
+        Self {
+            top: top.into(),
+            row: Some(row.to_string()),
+            terminal: None,
+            pct: None,
+        }
+    }
+
+    /// 进度：顶部原文 + 条目「正在发送…」+ 百分比
+    fn progress(top: String, pct: u8) -> Self {
+        Self {
+            top,
+            row: Some("正在发送…".into()),
+            terminal: None,
+            pct: Some(pct),
+        }
+    }
+
+    /// 终态：顶部原文 + 条目终态文案 + 图标类型
+    fn terminal(top: impl Into<String>, row: &str, kind: TerminalKind) -> Self {
+        Self {
+            top: top.into(),
+            row: Some(row.to_string()),
+            terminal: Some(kind),
+            pct: None,
+        }
+    }
+
+    /// 纯提示（只更新顶部，不动条目）
+    fn notice(top: impl Into<String>) -> Self {
+        Self {
+            top: top.into(),
+            row: None,
+            terminal: None,
+            pct: None,
+        }
+    }
+}
+
 pub struct Ui {
-    pub app: gtk::Application,
+    pub app: adw::Application,
     pub config: RefCell<config::Config>,
     /// 当前接收服务的命令发送端；重启服务时会换成新通道。
     pub cmd_tx: RefCell<async_channel::Sender<Command>>,
@@ -113,9 +180,18 @@ pub struct Ui {
     pub ui_rx: async_channel::Receiver<UiCommand>,
     #[allow(deprecated)]
     pub window: RefCell<Option<adw::ApplicationWindow>>,
+    /// 设置窗「接收服务」状态行的弱引用，用于让副标题实时跟随服务状态。
+    /// 设置窗 hide_on_close 只创建一次，用弱引用避免窗口销毁后悬空。
+    pub status_row: RefCell<Option<glib::WeakRef<adw::ActionRow>>>,
+    /// 只反映服务状态的最短描述（不含传输进度），供设置窗晚开时初始化。
+    pub service_status: RefCell<String>,
     pub send_panel: RefCell<Option<SendPanel>>,
     pub send_tx: async_channel::Sender<SendIntent>,
-    pub send_status_rx: async_channel::Receiver<String>,
+    pub send_status_rx: async_channel::Receiver<SendStatus>,
+    /// 当前在途发送任务的后端控制句柄：取消按钮/面板关闭时调用 send_cancel。
+    /// 用 Rc 是因为发送任务的事件循环闭包与 Ui 要共享同一份句柄：任务结束时
+    /// 闭包清空它，取消/关闭时 Ui 读取它。
+    pub send_control: Rc<RefCell<Option<mta_rs_sender::SendControl>>>,
     pub downloading: Cell<bool>,
     /// 已为该 task 发过"传输中（带取消按钮）"通知，避免每次进度刷新都重弹横幅。
     pub progress_notified: RefCell<HashMap<String, ()>>,
@@ -141,18 +217,23 @@ pub struct Ui {
 }
 
 impl Ui {
-    fn new(app: gtk::Application, log_handle: logging::LogHandle) -> Self {
+    fn new(app: adw::Application, log_handle: logging::LogHandle) -> Self {
         let cfg = config::load();
         let (events_tx, events_rx) = async_channel::unbounded();
         let (cmd_tx, _cmd_rx) = async_channel::unbounded();
         let (ui_tx, ui_rx) = async_channel::unbounded();
         let (send_tx, send_rx) = async_channel::unbounded::<SendIntent>();
-        let (send_status_tx, send_status_rx) = async_channel::unbounded::<String>();
+        let (send_status_tx, send_status_rx) = async_channel::unbounded::<SendStatus>();
         let tray_tx = tray::spawn(ui_tx);
+        // 在途发送任务的后端控制句柄：Ui 字段与发送任务闭包共享同一 Rc，
+        // cancel-send action / 面板取消 / 关闭面板都从这里取 SendControl。
+        let send_control: Rc<RefCell<Option<mta_rs_sender::SendControl>>> =
+            Rc::new(RefCell::new(None));
         // 发送任务：SendIntent → mta-rs-sender 服务 → 通知进度/结果。
         {
             let app = app.downgrade();
             let status_tx = send_status_tx.clone();
+            let app_send_control = send_control.clone();
             // 同一时间只允许一个发送任务：旧任务若卡在 BLE 连接，它的失败事件
             // 会在几分钟后冒出来覆盖新任务的状态（真机踩过：显示"发送失败"
             // 但新任务其实正在传输）。用 busy 标记串行化，事件通道也就不会串。
@@ -161,9 +242,9 @@ impl Ui {
                 while let Ok(intent) = send_rx.recv().await {
                     let Some(app) = app.upgrade() else { break };
                     if busy.get() {
-                        let _ = status_tx.try_send(
-                            "已有发送任务进行中，请等待当前任务结束（或点「取消发送」）".into(),
-                        );
+                        let _ = status_tx.try_send(SendStatus::notice(
+                            "已有发送任务进行中，请等待当前任务结束（或点「取消发送」）",
+                        ));
                         continue;
                     }
                     busy.set(true);
@@ -174,7 +255,7 @@ impl Ui {
                         intent.files.len()
                     );
                     let (ev_tx, ev_rx) = async_channel::unbounded::<mta_rs_sender::Event>();
-                    mta_rs_sender::service::spawn(
+                    let handle = mta_rs_sender::service::spawn(
                         mta_rs_sender::SendJob {
                             device: intent.device.clone(),
                             files: intent.files.clone(),
@@ -185,13 +266,23 @@ impl Ui {
                         },
                         ev_tx,
                     );
+                    // 保存后端控制句柄：面板行内取消 / 通知取消 / 关闭面板时
+                    // 统一走 handle.control().send_cancel()（先发 status 再断网）。
+                    *app_send_control.borrow_mut() = Some(handle.control());
                     notify::send_started(&app, &intent.device.name, intent.files.len());
                     let ui_app = app.clone();
                     let device_name = intent.device.name.clone();
                     let status_tx = status_tx.clone();
                     let busy = busy.clone();
+                    // 内层事件循环任务结束时也要清空控制句柄；单独克隆一份，
+                    // 不能 move 外层循环的 app_send_control（否则下一轮迭代
+                    // 在 :204 处 use of moved value）。
+                    let app_send_control = app_send_control.clone();
                     glib::spawn_future_local(async move {
                         let mut last_pct = 0u8;
+                        // 是否已收到第一个 WaitingReceiver：作为条目终态归因的
+                        // 阶段分界——之前 Failed 归「服务异常」，之后归「连接失败」。
+                        let mut wss_started = false;
                         while let Ok(ev) = ev_rx.recv().await {
                             match ev {
                                 mta_rs_sender::Event::Preparing { device, mode } => {
@@ -205,9 +296,10 @@ impl Ui {
                                             "正在建立 Wi-Fi Direct（P2P GO），等待 {device} 加入…"
                                         )
                                     };
-                                    let _ = status_tx.try_send(text);
+                                    let _ = status_tx.try_send(SendStatus::stage(text, "创建传输通道…"));
                                 }
                                 mta_rs_sender::Event::WaitingReceiver { port, ip, ssid, psk, mode } => {
+                                    wss_started = true;
                                     let text = if mode.is_emulation() {
                                         format!(
                                             "凭据已写入：WiFi {ssid} 密码 {psk}，等待手机连接 {ip}:{port}…\n\n\
@@ -219,10 +311,13 @@ impl Ui {
                                             "凭据已写入：WiFi {ssid} 密码 {psk}，等待手机连接 {ip}:{port}…"
                                         )
                                     };
-                                    let _ = status_tx.try_send(text);
+                                    let _ = status_tx.try_send(SendStatus::stage(text, "等待设备接入…"));
                                 }
                                 mta_rs_sender::Event::RequestSent => {
-                                    let _ = status_tx.try_send("已发送传输请求，等待手机下载…".into());
+                                    let _ = status_tx.try_send(SendStatus::stage(
+                                        "已发送传输请求，等待手机下载…",
+                                        "等待接收…",
+                                    ));
                                 }
                                 mta_rs_sender::Event::Progress { transferred, total } => {
                                     let pct = if total > 0 {
@@ -230,33 +325,76 @@ impl Ui {
                                     } else { 0 };
                                     if pct >= last_pct + 10 || transferred == total {
                                         last_pct = pct;
-                                        let _ = status_tx.try_send(format!("发送中 {pct}%"));
+                                        let top = format!("发送中 {pct}%");
+                                        let _ = status_tx.try_send(SendStatus::progress(top.clone(), pct));
                                         notify::send_progress(&ui_app, &device_name, pct, transferred, total);
                                     }
                                 }
                                 mta_rs_sender::Event::Completed => {
-                                    let _ = status_tx.try_send("✓ 发送完成，对端已确认".into());
+                                    let _ = status_tx.try_send(SendStatus::terminal(
+                                        "✓ 发送完成，对端已确认",
+                                        "发送成功",
+                                        TerminalKind::Success,
+                                    ));
                                     notify::send_completed(&ui_app, &device_name);
                                 }
                                 mta_rs_sender::Event::Rejected { reason } => {
-                                    let _ = status_tx.try_send(format!("✗ 对端拒绝: {reason}"));
+                                    // 终态文案按 reason 优先映射，不受阶段影响。
+                                    let row = match reason.trim() {
+                                        "user refuse" => "对方已拒绝",
+                                        "user interrupt" => "对方已取消",
+                                        r if r.contains("no response") => "对方无响应",
+                                        _ => "发送失败",
+                                    };
+                                    let _ = status_tx.try_send(SendStatus::terminal(
+                                        format!("✗ 对端拒绝: {reason}"),
+                                        row,
+                                        TerminalKind::Fail,
+                                    ));
                                     notify::send_failed(&ui_app, &format!("对端拒绝: {reason}"));
                                 }
                                 mta_rs_sender::Event::Incomplete => {
-                                    let _ = status_tx.try_send("✗ 对端报告文件未收齐".into());
+                                    let _ = status_tx.try_send(SendStatus::terminal(
+                                        "✗ 对端报告文件未收齐",
+                                        "文件传输缺失",
+                                        TerminalKind::Fail,
+                                    ));
                                     notify::send_failed(&ui_app, "对方未收齐文件");
                                 }
                                 mta_rs_sender::Event::Cancelled => {
-                                    let _ = status_tx.try_send("已取消发送（已通知对端）".into());
+                                    let _ = status_tx.try_send(SendStatus::terminal(
+                                        "已取消发送（已通知对端）",
+                                        "取消发送",
+                                        TerminalKind::Cancelled,
+                                    ));
                                 }
                                 mta_rs_sender::Event::Failed { reason } => {
-                                    let _ = status_tx.try_send(format!("✗ 发送失败: {reason}"));
+                                    // anyhow 错误链很长（含 GDBus 底层原始报错如
+                                    // "the target object was either not present or removed"），
+                                    // 顶部状态行只显示简短的用户可读提示；完整链仍进桌面通知供诊断。
+                                    let brief = if reason.contains("连接接收端蓝牙") {
+                                        "连接接收端蓝牙超时/失败".to_string()
+                                    } else {
+                                        reason.clone()
+                                    };
+                                    // 条目终态归因：按 WSS 阶段分（no response 走 Rejected 分支）。
+                                    let row = if wss_started {
+                                        "连接失败"
+                                    } else {
+                                        "服务异常"
+                                    };
+                                    let _ = status_tx.try_send(SendStatus::terminal(
+                                        format!("✗ 发送失败: {brief}"),
+                                        row,
+                                        TerminalKind::Fail,
+                                    ));
                                     notify::send_failed(&ui_app, &reason);
                                 }
                                 mta_rs_sender::Event::Finished => {}
                             }
                         }
-                        // 事件通道关闭（任务线程结束）→ 释放发送权。
+                        // 事件通道关闭（任务线程结束）→ 释放发送权与控制句柄。
+                        *app_send_control.borrow_mut() = None;
                         busy.set(false);
                     });
                 }
@@ -272,9 +410,12 @@ impl Ui {
             tray_state: RefCell::new(TrayState::default()),
             ui_rx,
             window: RefCell::new(None),
+            status_row: RefCell::new(None),
+            service_status: RefCell::new("正在启动…".into()),
             send_panel: RefCell::new(None),
             send_tx,
             send_status_rx,
+            send_control,
             downloading: Cell::new(false),
             progress_notified: RefCell::new(HashMap::new()),
             last_ble: Cell::new(None),
@@ -297,7 +438,47 @@ impl Ui {
     fn start(self: &Rc<Self>) {
         *self.hold_guard.borrow_mut() = Some(self.app.hold());
         gtk::Window::set_default_icon_name(APP_ID);
+
+        // 发送状态全局唯一消费 task：只在这里 recv，避免旧面板的 clone receiver
+        // 与新面板竞争导致状态（尤其较晚到达的蓝牙失败）被已销毁的旧面板吃掉。
+        // 面板不存在时丢弃状态（在途任务结果由通知呈现）。
+        {
+            let rx = self.send_status_rx.clone();
+            let weak = Rc::downgrade(self);
+            glib::spawn_future_local(async move {
+                while let Ok(status) = rx.recv().await {
+                    let Some(ui) = weak.upgrade() else { break };
+                    {
+                        let guard = ui.send_panel.borrow();
+                        if let Some(panel) = guard.as_ref() {
+                            panel.show_status(&status);
+                        }
+                    }
+                }
+            });
+        }
         config::ensure_download_dir(&self.config.borrow());
+
+        // 行内取消按钮：抹掉 Button 自带灰底/边框/阴影，环形背景与高亮由
+        // send_panel.rs 的 draw_func 按 state-flags 绘制；这里只管图标颜色。
+        // hover/focus → 图标红；pressed(active) → 图标取设备条目背景色（融入环的实红底）。
+        if let Some(display) = gtk::gdk::Display::default() {
+            let provider = gtk::CssProvider::new();
+            provider.load_from_data(
+                ".mta-cancel-icon { background: none; border: none; box-shadow: none; } \
+                 .mta-cancel-icon:hover, .mta-cancel-icon:focus { color: #e03333; } \
+                 .mta-cancel-icon:active { color: #f6f5f4; } \
+                 .mta-brand-icon { min-width: 44px; min-height: 44px; max-width: 44px; max-height: 44px; } \
+                 .mta-info-box { background-color: #f0f0f0; border-radius: 12px; } \
+                 .mta-success-icon { color: #21c45a; } \
+                 .mta-fail-icon { color: #e03333; }",
+            );
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
 
         // 首次启动记录网卡/驱动/能力；后续启动比对，变化时更新能力位。
         // 必须在 spawn_service 之前完成，保证第一次广播注册就用上新能力位。
@@ -392,11 +573,13 @@ impl Ui {
             return;
         }
         tracing::info!("[UI] 重启接收服务（重新读取品牌/能力位并注册广播）");
-        self.push_tray(TrayState {
-            headline: "正在重启服务…".into(),
-            detail: "重新配置蓝牙广播参数".into(),
-            attention: false,
-        });
+        self.push_service(
+            "正在重启服务…",
+            "重新配置蓝牙广播参数".into(),
+            // 重启期间服务处于异常（不可用）状态：托盘变灰，但由 restarting
+            // 标记保证不弹通知；设置窗状态行由 push_service 同步更新。
+            true,
+        );
         let timeout = self.config.borrow().shutdown_timeout();
         let _ = self.cmd_tx.borrow().try_send(Command::Shutdown { timeout });
 
@@ -486,6 +669,13 @@ impl Ui {
             let ui = self.clone();
             let action = gio::SimpleAction::new("open-folder", None);
             action.connect_activate(move |_, _| ui.open_download_dir());
+            app.add_action(&action);
+        }
+        {
+            // 发送通知的「取消发送」按钮：走后端 SendControl::send_cancel。
+            let ui = self.clone();
+            let action = gio::SimpleAction::new("cancel-send", None);
+            action.connect_activate(move |_, _| ui.cancel_current_send());
             app.add_action(&action);
         }
         {
@@ -579,19 +769,19 @@ impl Ui {
                 notify::ble_restored(&self.app);
                 notify::adv_restored(&self.app);
                 self.adv_notify_at.set(None);
-                self.push_tray(TrayState {
-                    headline: "等待手机发送".into(),
-                    detail: format!("蓝牙广播中 · {device_name}"),
-                    attention: false,
-                });
+                self.push_service(
+                    "等待手机发送",
+                    format!("蓝牙广播中 · {device_name}"),
+                    false,
+                );
             }
             Event::DeviceName { name } => {
                 if !self.downloading.get() {
-                    self.push_tray(TrayState {
-                        headline: "等待手机发送".into(),
-                        detail: format!("蓝牙广播中 · {name}"),
-                        attention: false,
-                    });
+                    self.push_service(
+                        "等待手机发送",
+                        format!("蓝牙广播中 · {name}"),
+                        false,
+                    );
                 }
             }
             Event::WaitingBluetooth { blocked } => {
@@ -600,51 +790,47 @@ impl Ui {
                 if blocked {
                     notify::bluetooth_blocked(&self.app);
                 }
-                self.push_tray(TrayState {
-                    headline: if blocked {
-                        "蓝牙被软阻塞".into()
-                    } else {
-                        "等待蓝牙开启".into()
-                    },
-                    detail: if blocked {
-                        "GNOME 快捷设置里把蓝牙关再开，或 sudo rfkill unblock bluetooth".into()
-                    } else {
-                        "打开蓝牙后会自动开始广播".into()
-                    },
-                    attention: true,
-                });
+                let headline = if blocked {
+                    "蓝牙被软阻塞"
+                } else {
+                    "等待蓝牙开启"
+                };
+                let detail = if blocked {
+                    "GNOME 快捷设置里把蓝牙关再开，或 sudo rfkill unblock bluetooth".into()
+                } else {
+                    "打开蓝牙后会自动开始广播".into()
+                };
+                self.push_service(headline, detail, true);
             }
             Event::Power { on, blocked } => {
                 self.bt_on.set(on);
                 if on {
                     notify::bluetooth_unblocked(&self.app);
                     if !self.downloading.get() {
-                        self.push_tray(TrayState {
-                            headline: "等待手机发送".into(),
-                            detail: format!(
+                        self.push_service(
+                            "等待手机发送",
+                            format!(
                                 "蓝牙广播中 · 保存到 {}",
                                 self.config.borrow().download_dir
                             ),
-                            attention: false,
-                        });
+                            false,
+                        );
                     }
                 } else {
                     if blocked {
                         notify::bluetooth_blocked(&self.app);
                     }
-                    self.push_tray(TrayState {
-                        headline: if blocked {
-                            "蓝牙被软阻塞".into()
-                        } else {
-                            "等待蓝牙开启".into()
-                        },
-                        detail: if blocked {
-                            "GNOME 快捷设置里把蓝牙关再开，或 sudo rfkill unblock bluetooth".into()
-                        } else {
-                            "打开蓝牙后会自动开始广播".into()
-                        },
-                        attention: true,
-                    });
+                    let headline = if blocked {
+                        "蓝牙被软阻塞"
+                    } else {
+                        "等待蓝牙开启"
+                    };
+                    let detail = if blocked {
+                        "GNOME 快捷设置里把蓝牙关再开，或 sudo rfkill unblock bluetooth".into()
+                    } else {
+                        "打开蓝牙后会自动开始广播".into()
+                    };
+                    self.push_service(headline, detail, true);
                 }
             }
             Event::Ble { instances } => {
@@ -656,11 +842,11 @@ impl Ui {
                 let prev = self.last_ble.replace(instances);
                 match instances {
                     Some(0) => {
-                        self.push_tray(TrayState {
-                            headline: "蓝牙广播丢失".into(),
-                            detail: "手机搜不到本机；请重启应用或蓝牙服务".into(),
-                            attention: true,
-                        });
+                        self.push_service(
+                            "蓝牙广播丢失",
+                            "手机搜不到本机；请重启应用或蓝牙服务".into(),
+                            true,
+                        );
                         if prev != Some(0) {
                             notify::bluetooth_retry_notification(
                                 &self.app,
@@ -671,33 +857,35 @@ impl Ui {
                         }
                     }
                     Some(n) if n > 1 => {
-                        self.push_tray(TrayState {
-                            headline: format!("广播实例 {n}（泄漏）"),
-                            detail: "若手机搜不到，sudo systemctl restart bluetooth".into(),
-                            attention: true,
-                        });
+                        self.push_service(
+                            &format!("广播实例 {n}（泄漏）"),
+                            "若手机搜不到，sudo systemctl restart bluetooth".into(),
+                            true,
+                        );
                     }
                     Some(_) => {
                         notify::ble_restored(&self.app);
                         if !self.downloading.get() {
-                            self.push_tray(TrayState {
-                                headline: "等待手机发送".into(),
-                                detail: format!("蓝牙广播中 · 保存到 {}", self.config.borrow().download_dir),
-                                attention: false,
-                            });
+                            self.push_service(
+                                "等待手机发送",
+                                format!("蓝牙广播中 · 保存到 {}", self.config.borrow().download_dir),
+                                false,
+                            );
                         }
                     }
                     None => {
-                        self.push_tray(TrayState {
-                            headline: "读不到广播状态".into(),
-                            detail: "BlueZ 心跳无响应".into(),
-                            attention: true,
-                        });
+                        self.push_service(
+                            "读不到广播状态",
+                            "BlueZ 心跳无响应".into(),
+                            true,
+                        );
                     }
                 }
             }
             Event::AdvRetrying { message } => {
-                if self.quitting.get() {
+                // 退出或重启过程中广播暂未就绪是预期现象，不弹通知、也不把
+                // 托盘刷成异常（重启的灰色由 restart_service 负责设置）。
+                if self.quitting.get() || self.restarting.get() {
                     return;
                 }
                 self.service_alive.set(true);
@@ -719,12 +907,12 @@ impl Ui {
                          必要时会重启蓝牙服务，其他蓝牙设备可能短暂断开）。",
                     );
                 }
-                self.push_tray(TrayState {
-                    headline: "蓝牙广播未启动".into(),
-                    detail: "请手动关闭再打开蓝牙；程序会自动重试；\
-                             仍失败可点通知里的「重置蓝牙」".into(),
-                    attention: true,
-                });
+                self.push_service(
+                    "蓝牙广播未启动",
+                    "请手动关闭再打开蓝牙；程序会自动重试；\
+                      仍失败可点通知里的「重置蓝牙」".into(),
+                    true,
+                );
                 tracing::warn!("[ADV] {message}");
             }
             Event::Session(se) => self.on_session(se),
@@ -737,11 +925,7 @@ impl Ui {
                 self.service_alive.set(false);
                 self.downloading.set(false);
                 notify::startup_error(&self.app, &message);
-                self.push_tray(TrayState {
-                    headline: "接收服务未运行".into(),
-                    detail: message,
-                    attention: true,
-                });
+                self.push_service("接收服务未运行", message, true);
             }
             Event::Stopped => {
                 self.service_alive.set(false);
@@ -751,11 +935,11 @@ impl Ui {
                     // 重启过程中的旧实例退出是预期的，不提示「已停止」。
                     tracing::info!("[UI] 旧服务已退出，等待新服务启动");
                 } else {
-                    self.push_tray(TrayState {
-                        headline: "接收服务已停止".into(),
-                        detail: "可在设置 → 状态里点「重启服务」".into(),
-                        attention: true,
-                    });
+                    self.push_service(
+                        "接收服务已停止",
+                        "可在设置 → 状态里点「重启服务」".into(),
+                        true,
+                    );
                 }
             }
         }
@@ -906,6 +1090,28 @@ impl Ui {
         let _ = self.tray_tx.try_send(st);
     }
 
+    /// 更新设置窗「接收服务」状态行的副标题。
+    /// 与托盘 detail 分开：托盘 detail 会被传输进度覆盖，而这里只反映服务状态。
+    /// 设置窗是 hide_on_close、全局只创建一次，用弱引用避免窗口销毁后悬空；
+    /// 窗口未打开时 upgrade 返回 None，直接跳过。
+    fn set_service_status(&self, text: &str) {
+        *self.service_status.borrow_mut() = text.to_owned();
+        if let Some(row) = self.status_row.borrow().as_ref().and_then(|r| r.upgrade()) {
+            row.set_subtitle(text);
+        }
+    }
+
+    /// 服务级状态变化：用 headline 作为设置窗「接收服务」的短状态，
+    /// 同时更新托盘。传输事件不走这里，避免把「接收中 45%」写进服务状态行。
+    fn push_service(&self, headline: &str, detail: String, attention: bool) {
+        self.set_service_status(headline);
+        self.push_tray(TrayState {
+            headline: headline.into(),
+            detail,
+            attention,
+        });
+    }
+
     fn request_unblock(self: &Rc<Self>) {
         if self.unblocking.replace(true) {
             return;
@@ -942,6 +1148,41 @@ impl Ui {
         }
     }
 
+    /// 若有在途发送任务，把它的状态转入通知（面板刷新/关闭时调用）。
+    /// 判断依据与发送任务闭包一致：send_control 为 Some 表示任务未结束。
+    pub fn send_in_background_if_active(&self) {
+        if self.send_control.borrow().is_some() {
+            // 目标设备名未在 Ui 中缓存，留空让通知显示通用文案；
+            // 进度/完成仍由 send_progress/send_completed 用同一 id 更新。
+            notify::send_in_background(&self.app, "", "");
+            tracing::info!("[SEND] 在途任务状态已转入通知");
+        }
+    }
+
+    /// 取消当前发送任务：走后端 SendControl::send_cancel（先发 status type=3，
+    /// 再 cleanup 分组/BLE）。async 方法含 IO 等待，放到独立线程的一次性
+    /// current_thread runtime 里跑，避免阻塞 GTK 主线程（照 CLI Ctrl-C 写法）。
+    pub fn cancel_current_send(&self) {
+        let control = self.send_control.borrow().clone();
+        let Some(control) = control else {
+            tracing::info!("[SEND] cancel-send：当前无在途任务，忽略");
+            return;
+        };
+        // 撤销「正在发送文件」通知（含通知上的「取消发送」按钮本身），
+        // 避免任务已取消但通知仍停留/仍显示取消按钮。
+        notify::withdraw_send(&self.app);
+        std::thread::Builder::new()
+            .name("mta-gtk-send-cancel".into())
+            .spawn(move || {
+                match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(rt) => rt.block_on(control.send_cancel()),
+                    Err(e) => tracing::warn!("[SEND] 取消发送 runtime 创建失败: {e}"),
+                }
+            })
+            .ok();
+        tracing::info!("[SEND] 已触发 send_cancel");
+    }
+
     pub fn open_download_dir(&self) {
         let dir = self.config.borrow().download_dir();
         let _ = std::fs::create_dir_all(&dir);
@@ -956,7 +1197,7 @@ impl Ui {
     pub fn request_reset_bluetooth(self: &Rc<Self>) {
         let ui = self.clone();
         // D-Bus 调用 + polkit 可能弹密码框，阻塞；放到后台线程执行。
-        // gtk::Application 非 Send，不能进线程：用 async_channel 把结果传回主线程。
+        // adw::Application 非 Send，不能进线程：用 async_channel 把结果传回主线程。
         tracing::info!("[SVC] 收到蓝牙复位请求，调用 root helper（polkit 可能弹窗）");
         let (tx, rx) = async_channel::bounded::<Result<String, String>>(1);
         glib::spawn_future_local(async move {
@@ -1009,7 +1250,7 @@ impl Ui {
     }
 }
 
-fn add_string_action<F: Fn(&str) + 'static>(app: &gtk::Application, name: &str, f: F) {
+fn add_string_action<F: Fn(&str) + 'static>(app: &adw::Application, name: &str, f: F) {
     let action = gio::SimpleAction::new(name, Some(VariantTy::STRING));
     action.connect_activate(move |_, param| {
         if let Some(s) = param.and_then(|v| v.get::<String>()) {

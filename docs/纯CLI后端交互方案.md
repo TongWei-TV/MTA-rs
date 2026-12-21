@@ -109,8 +109,8 @@ $ mta-rs send ~/Pictures/a.jpg
 - 这部分只是 `mta-rs send` 前端薄壳（得到 `FoundDevice` 的方式），构造 `SendJob` 与调 `service::spawn` 不变，**对 GUI 接口零影响**。
 
 - 进度来自 `mta-rs-sender::Event::{Preparing,WaitingReceiver,RequestSent,Progress,Completed,...}`；
-- 发送中 Ctrl-C → 置位 `SendJob.cancel`（AtomicBool），后端先发 `status type=3 reason="user refuse"` 再收尾；
-- 发送完成后不自动退出：提示“是否结束本次任务？[Y/n]（n=继续发送，Ctrl-C=清理并退出）”。无论退出还是继续，都先断开本次建立的 BLE 连接；输入 `n` 回到选机流程，不复用已完成会话的蓝牙连接。
+- 发送中 Ctrl-C → CLI 只调用一次后端 `SendControl::send_cancel()`：置位取消；活动 WSS 会话发 `status type=3 reason="user refuse"` 并确认写出，不等待文件发送完成，随后由 `send_cancel` 立即调用 `cleanup` 释放 P2P/AP 分组与 BLE。CLI 不自行实现清理逻辑；
+- 发送完成后不自动退出：提示“是否结束本次任务？[Y/n]（n=继续发送，Ctrl-C=清理并退出）”。本次 BLE 连接由后端在任务结束时清理；输入 `n` 回到选机流程，不复用已完成会话的蓝牙连接。
 
 ## 3. 实现映射（复用现成 API，不改后端）
 
