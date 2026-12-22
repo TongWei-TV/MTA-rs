@@ -21,8 +21,6 @@ pub struct Config {
     pub autostart: bool,
     /// 发送时手机显示的本机名称；空 = 自动读取系统设备名。
     pub device_name: String,
-    /// 网卡不支持 P2P 时，是否允许用普通 AP 近似冒充 Wi-Fi Direct GO。
-    pub ap_p2p_emulation: bool,
     /// 写入 P2pInfo 后若接收端未接入 GO，是否每 2 秒自动重写一次（最多 5 次）。
     pub auto_resend_credentials: bool,
     /// 发送时本机主广播 ServiceData 的品牌 ID（低字节）。
@@ -85,7 +83,6 @@ impl Default for Config {
             encrypt_receive: false,
             autostart: autostart_enabled(),
             device_name: String::new(),
-            ap_p2p_emulation: false,
             auto_resend_credentials: true,
             adv_brand: 0,
             log_level: LogLevel::Info,

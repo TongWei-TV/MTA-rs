@@ -1,8 +1,7 @@
 //! 发送面板：文件管理器右键「用 MTA 发送」唤起，BLE 发现设备并展示。
 //!
 //! 这是任务性面板（不是常驻主窗口）：选中文件后打开，发现设备列表按 RSSI 排序。
-//! 打开时先探测 P2P 能力：支持则走 Wi-Fi Direct；不支持时由设置决定是否允许
-//! 用普通 AP 冒充，允许则继续扫描，否则直接拦截显示原因。
+//! 打开时先探测 P2P 能力：支持则走 Wi-Fi Direct；不支持则顶部横幅提示原因并拦截（不扫描设备）。
 //!
 //! 交互模型（2026-12-20 重构）：选中设备后**不切页**——设备列表继续刷新，
 //! 进度/状态/取消按钮直接显示在被选中的那一行；其他设备仍可点选（串行发送：
@@ -18,7 +17,7 @@ use std::time::Instant;
 
 use adw::prelude::*;
 use gtk::glib;
-use mta_rs_io::p2p_go::{self, SendLinkMode};
+use mta_rs_io::p2p_go;
 use mta_rs_io::scan::{spawn_scan_continuous, FoundDevice, ScanController};
 
 use crate::{notify, SendStatus, TerminalKind, Ui};
@@ -29,7 +28,22 @@ const BRAND_ICON_SIZE: i32 = 44;
 /// 进度环 DrawingArea 内容边长：可见外径 = 内容边长 − 线宽 = 44，与图标一致。
 const RING_CONTENT_SIZE: i32 = 48;
 /// 右侧 symbolic 图标统一像素尺寸（箭头/取消/终态 ✔✘）。
-const ICON_CONTENT_SIZE: i32 = 16;
+const ICON_CONTENT_SIZE: i32 = 20;
+/// 设备行后缀区固定宽度：未选中（只箭头）与发送/终态（状态文字+进度环）共用，
+/// 使 title/subtitle 的可用宽度恒定，避免状态切换时布局跳动、图标看似位移。
+const SUFFIX_WIDTH: i32 = 160;
+/// 后缀区内图标槽固定宽度（≥ 进度环 48px）：箭头与进度环共用这个槽位，
+/// 二者中心完全重合，状态切换时图标不会左右跳。
+const ICON_SLOT_WIDTH: i32 = 48;
+/// 状态文字槽固定宽度：未选中态留空，发送/终态放状态标签。
+const STATUS_SLOT_WIDTH: i32 = SUFFIX_WIDTH - ICON_SLOT_WIDTH - 8;
+
+/// 设备行后缀区的两个固定槽位（都在同一个固定宽 Box 内）。
+#[derive(Clone)]
+struct RowSuffix {
+    status_slot: gtk::Box,
+    icon_slot: gtk::Box,
+}
 
 /// 按品牌 ID 返回品牌图标控件（图标文件名来自运行时资源 brands.json）。
 ///
@@ -72,12 +86,14 @@ fn brand_image(brand: Option<u8>) -> gtk::Widget {
 fn next_arrow_image() -> gtk::Image {
     let img = gtk::Image::from_icon_name("go-next-symbolic");
     img.set_pixel_size(ICON_CONTENT_SIZE);
+    // 撑满 48px 图标槽后居中，使箭头中心与发送时的进度环中心完全重合。
+    img.set_hexpand(true);
+    img.set_halign(gtk::Align::Center);
     img
 }
 
 /// 选设备后的回调。
-pub type DeviceSelectedFn =
-    Rc<dyn Fn(&FoundDevice, &[PathBuf], SendLinkMode, bool, Arc<AtomicBool>)>;
+pub type DeviceSelectedFn = Rc<dyn Fn(&FoundDevice, &[PathBuf], Arc<AtomicBool>)>;
 
 /// 用户选择设备后要发送的意图，供后续传输层消费。
 #[derive(Debug, Clone)]
@@ -86,10 +102,6 @@ pub struct SendIntent {
     pub files: Vec<PathBuf>,
     /// 发送时写入 WSS `senderName` 的本机名称。
     pub sender_name: String,
-    /// 面板打开时探测到的建网方式。
-    pub link_mode: SendLinkMode,
-    /// 设置里是否允许不支持 P2P 时用普通 AP 冒充。
-    pub ap_p2p_emulation: bool,
     /// 设置里是否允许接收端未接入时自动重发凭据。
     pub auto_resend_credentials: bool,
     /// 本面板的取消标志：服务端在传输中检查它并先发 status 再断网。
@@ -118,17 +130,22 @@ struct PanelState {
     files: Rc<RefCell<Vec<PathBuf>>>,
     devices: Rc<RefCell<Vec<FoundDevice>>>,
     list: adw::PreferencesGroup,
-    status: adw::StatusPage,
-    stack: gtk::Stack,
+    /// 顶部横幅：本机不支持 P2P 时提示原因（替代原「无法发送」拦截页）。
+    banner: adw::Banner,
     /// 常驻扫描控制器：面板存活期间一直扫（与 CLI 一致），刷新只 reset 不清线程。
-    scan: Rc<ScanController>,
+    /// 用 RefCell 包裹：空列表 20 秒后 stop，刷新时要重新 spawn 替换旧控制器。
+    scan: Rc<RefCell<ScanController>>,
+    /// 起扫描时的本机名称：stop 后重新 spawn_scan_continuous 要用。
+    own_name: String,
+    /// 空列表停止扫描的截止时刻；`None` = 已取消计时（发现过设备或已停止）。
+    empty_deadline: Rc<RefCell<Option<Instant>>>,
+    /// 是否已因空列表 20 秒停止扫描：停止后不再取列表，刷新时重新起扫描。
+    scan_stopped: Rc<Cell<bool>>,
     blocked: Rc<Cell<bool>>,
-    /// 当前建网方式；`None` = 被拦截，不能扫描/发送。
-    mode: Rc<Cell<Option<SendLinkMode>>>,
-    /// 设置里是否允许普通 AP 冒充（每次打开面板重新读取）。
-    allow_ap: Rc<Cell<bool>>,
     cancel: Rc<RefCell<Option<Arc<AtomicBool>>>>,
-    /// 顶部文件信息区（居中大字、无边框）：首个文件名。
+    /// 顶部文件信息区（居中大字、无边框）：文件类型大图标（按首个文件推断）。
+    file_icon: gtk::Image,
+    /// 首个文件名。
     file_name_label: gtk::Label,
     /// 文件数量 / 总大小 / 建网方式。
     file_meta_label: gtk::Label,
@@ -141,6 +158,9 @@ struct PanelState {
     /// 每行「下一步」箭头的强引用（按地址索引）：ActionRow 的 suffix 不在
     /// last_child() 上，必须显式保存才能在发送时移除、终态时恢复，避免反复 add 堆积。
     arrows: Rc<RefCell<HashMap<String, gtk::Image>>>,
+    /// 每行固定宽度的后缀容器（按地址索引）：所有状态共用一个 Box，
+    /// 内部切换箭头/状态+环，容器本身始终是行的唯一 suffix。
+    suffix_boxes: Rc<RefCell<HashMap<String, RowSuffix>>>,
     /// 当前正在发送的设备地址；状态文本只更新这一行。
     active_addr: Rc<RefCell<Option<String>>>,
     /// 结果状态（✓/✗）后停止更新进度，但保留行内显示。
@@ -170,9 +190,8 @@ pub fn present(ui: &Rc<Ui>, files: Vec<PathBuf>) {
     if let Some(panel) = ui.send_panel.borrow().as_ref() {
         panel.add_files(files);
         panel.window().present();
-        // 面板实例被缓存：设置/网卡能力可能在两次打开之间变化，
-        // 这里重新探测 P2P 能力并按当前设置决定扫描还是拦截。
-        panel.apply_gate(ui.config.borrow().ap_p2p_emulation);
+        // 面板实例被缓存：网卡能力可能在两次打开之间变化，这里重新探测 P2P 能力。
+        panel.apply_gate();
         return;
     }
     let panel = SendPanel::new(
@@ -184,20 +203,16 @@ pub fn present(ui: &Rc<Ui>, files: Vec<PathBuf>) {
         let tx = ui.send_tx.clone();
         let sender_name = ui.device_display_name();
         let config = ui.config.clone();
-        panel.set_device_selected_callback(Rc::new(
-            move |device, files, link_mode, ap_p2p_emulation, cancel| {
-                let auto_resend_credentials = config.borrow().auto_resend_credentials;
-                let _ = tx.try_send(SendIntent {
-                    device: device.clone(),
-                    files: files.to_vec(),
-                    sender_name: sender_name.clone(),
-                    link_mode,
-                    ap_p2p_emulation,
-                    auto_resend_credentials,
-                    cancel,
-                });
-            },
-        ));
+        panel.set_device_selected_callback(Rc::new(move |device, files, cancel| {
+            let auto_resend_credentials = config.borrow().auto_resend_credentials;
+            let _ = tx.try_send(SendIntent {
+                device: device.clone(),
+                files: files.to_vec(),
+                sender_name: sender_name.clone(),
+                auto_resend_credentials,
+                cancel,
+            });
+        }));
     }
     {
         // 取消发送：走后端 SendControl::send_cancel（独立线程跑 async）。
@@ -220,9 +235,8 @@ pub fn present(ui: &Rc<Ui>, files: Vec<PathBuf>) {
     *ui.send_panel.borrow_mut() = Some(panel);
     if let Some(panel) = ui.send_panel.borrow().as_ref() {
         panel.window().present();
-        // 打开面板即检测 P2P：支持则走 Wi-Fi Direct；不支持时只有设置里
-        // 显式允许「用普通 AP 冒充」才继续扫描，否则直接拦截显示。
-        panel.apply_gate(ui.config.borrow().ap_p2p_emulation);
+        // 打开面板即检测 P2P：支持则走 Wi-Fi Direct，不支持则直接拦截显示。
+        panel.apply_gate();
     }
 }
 
@@ -234,23 +248,12 @@ impl SendPanel {
             .default_width(520)
             .default_height(600)
             .build();
-        // 任务窗口：不允许最大化/最小化，只保留关闭。
-        window.set_resizable(false);
-
+        // 最小宽度 = 默认宽度：窗口可放大，但不能比默认尺寸更窄，避免设备信息
+        // 被挤压换行导致布局跳动。
+        window.set_size_request(520, -1);
+        // 允许 resize；标题栏用 Adwaita 原生按钮组（min/max/close 全部保留），
+        // 与设置窗口风格一致。
         let header = adw::HeaderBar::new();
-        // 自己放一个关闭按钮，避免系统标题栏带出最大化/最小化。
-        header.set_show_start_title_buttons(false);
-        header.set_show_end_title_buttons(false);
-        let close_btn = gtk::Button::builder()
-            .icon_name("window-close-symbolic")
-            .tooltip_text("关闭")
-            .css_classes(["flat"])
-            .build();
-        {
-            let window = window.clone();
-            close_btn.connect_clicked(move |_| window.close());
-        }
-        header.pack_end(&close_btn);
 
         // 列表常驻：选中设备后不再切到 StatusPage，扫描更新继续刷新列表。
         // 用 PreferencesGroup 而非裸 ListBox：它自带 boxed-list + 带阴影的 frame，
@@ -263,13 +266,17 @@ impl SendPanel {
         page.add(&list);
         page.set_vexpand(true);
 
-        // StatusPage 只用于「无法发送 / 发现失败」等致命拦截，不再承载发送进度。
-        let status = adw::StatusPage::new();
-        status.set_title("正在发现设备");
-        status.set_description(Some("请确保手机开启互传接收，并打开蓝牙"));
+        // 顶部横幅：本机不支持 P2P 时提示原因，默认隐藏（替代原拦截页）。
+        let banner = adw::Banner::new("");
+        banner.set_revealed(false);
 
-        // 顶部文件信息区：浅灰背景的信息卡片，文字水平居中。
-        // 固定高度，文件名长短/状态文字变化时该区域不跳动。
+        // 顶部文件信息区：仿 Adwaita Clamp demo 的居中大图标 + 标题 + 说明。
+        // 文件类型大图标（96px，居中）：具体图标在 render_header 里按首个文件推断。
+        let file_icon = gtk::Image::from_icon_name("text-x-generic-symbolic");
+        file_icon.set_pixel_size(96);
+        file_icon.set_halign(gtk::Align::Center);
+        file_icon.set_margin_bottom(12);
+        // 文件名：title-1 大标题，居中。
         let file_name_label = gtk::Label::builder()
             .label("尚未选择文件")
             .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -277,42 +284,50 @@ impl SendPanel {
             .halign(gtk::Align::Center)
             .justify(gtk::Justification::Center)
             .build();
+        file_name_label.add_css_class("title-1");
+        // 文件信息（N 个文件 / 大小 / 建网方式）：accent 色突出，居中。
         let file_meta_label = gtk::Label::builder()
             .label("")
             .halign(gtk::Align::Center)
             .justify(gtk::Justification::Center)
             .build();
-        file_meta_label.add_css_class("dim-label");
+        file_meta_label.add_css_class("accent");
+        file_meta_label.set_margin_top(6);
+        // 发送状态（等待选择设备 / 正在发送 / 传输结果）：dim-label，单独一行。
+        // 长度靠外层 Clamp 限宽，不再额外设 max_width_chars / ellipsize。
         let send_status_label = gtk::Label::builder()
             .label("等待选择设备")
             .halign(gtk::Align::Center)
             .justify(gtk::Justification::Center)
+            .wrap(true)
             .build();
-        let info_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        info_box.set_height_request(160);
+        send_status_label.add_css_class("dim-label");
+        send_status_label.set_margin_top(6);
+        let info_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
         info_box.set_vexpand(false);
-        // Fill 让浅灰背景铺满整行宽度；label 各自 halign(Center) 实现文字居中。
         info_box.set_halign(gtk::Align::Fill);
-        info_box.set_valign(gtk::Align::Center);
-        info_box.set_margin_top(12);
-        info_box.set_margin_bottom(6);
-        info_box.add_css_class("mta-info-box");
+        info_box.set_margin_top(24);
+        info_box.set_margin_bottom(24);
+        info_box.append(&file_icon);
         info_box.append(&file_name_label);
         info_box.append(&file_meta_label);
         info_box.append(&send_status_label);
 
-        // PreferencesPage 自带边距，无需再手动设 margin（设了反而会裁阴影）。
-        let stack = gtk::Stack::new();
-        stack.add_titled(&page, Some("devices"), "设备");
-        stack.add_titled(&status, Some("status"), "状态");
-        stack.set_visible_child_name("devices");
-
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
+        // 横幅作为第二个 top bar，固定在 header 下方、不随内容滚动。
+        toolbar.add_top_bar(&banner);
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.append(&info_box);
-        content.append(&stack);
-        toolbar.set_content(Some(&content));
+        content.append(&page);
+        // Clamp：把「信息区 + 列表」整体限宽到 640（阈值 480），窗口拉大时
+        // 内容居中不拉伸；发送状态超长也只会在 Clamp 宽度内换行/省略，不撑宽窗口。
+        let clamp = adw::Clamp::builder()
+            .maximum_size(640)
+            .tightening_threshold(480)
+            .child(&content)
+            .build();
+        toolbar.set_content(Some(&clamp));
 
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         actions.set_halign(gtk::Align::End);
@@ -321,10 +336,7 @@ impl SendPanel {
         actions.set_margin_start(12);
         actions.set_margin_end(12);
         let refresh = gtk::Button::with_label("刷新");
-        let cancel = gtk::Button::with_label("取消");
-        cancel.add_css_class("flat");
         actions.append(&refresh);
-        actions.append(&cancel);
 
         let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
         outer.append(&toolbar);
@@ -335,19 +347,24 @@ impl SendPanel {
             files: Rc::new(RefCell::new(files)),
             devices: Rc::new(RefCell::new(Vec::new())),
             list,
-            status,
-            stack,
+            banner,
+            file_icon,
             file_name_label,
             file_meta_label,
             send_status_label,
-            scan: Rc::new(spawn_scan_continuous(own_name)),
+            scan: Rc::new(RefCell::new(spawn_scan_continuous(own_name.clone()))),
+            own_name,
+            // 面板刚打开：列表为空，启动 20 秒空列表计时（见定时器逻辑）。
+            empty_deadline: Rc::new(RefCell::new(Some(
+                Instant::now() + std::time::Duration::from_secs(20),
+            ))),
+            scan_stopped: Rc::new(Cell::new(false)),
             blocked: Rc::new(Cell::new(false)),
-            mode: Rc::new(Cell::new(None)),
-            allow_ap: Rc::new(Cell::new(false)),
             cancel: Rc::new(RefCell::new(None)),
             rows: Rc::new(RefCell::new(HashMap::new())),
             list_rows: Rc::new(RefCell::new(HashMap::new())),
             arrows: Rc::new(RefCell::new(HashMap::new())),
+            suffix_boxes: Rc::new(RefCell::new(HashMap::new())),
             active_addr: Rc::new(RefCell::new(None)),
             finished: Rc::new(Cell::new(false)),
             closed: Rc::new(Cell::new(false)),
@@ -380,8 +397,18 @@ impl SendPanel {
                 };
                 if last_fetch.elapsed() >= min_gap {
                     last_fetch = Instant::now();
-                    if !s.blocked.get() {
-                        if let Some(found) = s.scan.latest_list() {
+                    if !s.blocked.get() && !s.scan_stopped.get() {
+                        // 先把可能致命的扫描错误取出来（单独语句释放 borrow guard，
+                        // 避免下面 stop() 再 borrow 时冲突）。有错误则停扫描、提示刷新，
+                        // 并置 scan_stopped：刷新时复用「重新 spawn」分支恢复扫描。
+                        let scan_err = s.scan.borrow().try_take_error();
+                        if let Some(err) = scan_err {
+                            s.scan.borrow().stop();
+                            s.scan_stopped.set(true);
+                            *s.empty_deadline.borrow_mut() = None; // 别让空列表计时覆盖错误提示
+                            s.send_status_label.set_label(&err);
+                            tracing::info!("[SEND-PANEL] 扫描异常，已停止: {err}");
+                        } else if let Some(found) = s.scan.borrow().latest_list() {
                             let changed = found != *s.devices.borrow();
                             if changed {
                                 s.update_list(&found);
@@ -389,14 +416,25 @@ impl SendPanel {
                         }
                     }
                 }
+                // 空列表 20 秒计时：一旦拿到非空列表就永久取消（update_list 里处理）；
+                // 到点仍空则 stop 扫描并提示，直到用户点刷新才重启。
+                if let Some(deadline) = *s.empty_deadline.borrow() {
+                    if !s.blocked.get() && Instant::now() >= deadline {
+                        *s.empty_deadline.borrow_mut() = None;
+                        // 双保险：用 devices（已渲染列表）判断，避免队列延迟误判。
+                        if s.devices.borrow().is_empty() {
+                            s.scan.borrow().stop();
+                            s.scan_stopped.set(true);
+                            s.send_status_label
+                                .set_label("未发现设备，已停止扫描，点击「刷新」再次扫描");
+                            tracing::info!("[SEND-PANEL] 空列表 20 秒，已停止扫描");
+                        }
+                    }
+                }
                 glib::ControlFlow::Continue
             });
         }
 
-        {
-            let s = state.clone();
-            cancel.connect_clicked(move |_| s.cancel_send());
-        }
         {
             let s = state.clone();
             refresh.connect_clicked(move |_| s.refresh());
@@ -446,50 +484,32 @@ impl SendPanel {
     /// 按当前能力与设置门控：
     ///
     /// - 网卡支持 P2P：正常扫描并使用 Wi-Fi Direct；
-    /// - 不支持 P2P 且设置允许普通 AP 冒充：继续扫描，发送时走 AP；
-    /// - 不支持 P2P 且设置关闭：拦截，不扫描设备。
+    /// - 不支持 P2P：拦截，不扫描设备。
     ///
     /// 面板实例会在多次打开间复用，因此每次 present 都重新探测并应用。
-    pub fn apply_gate(&self, ap_emulation: bool) {
-        self.state.allow_ap.set(ap_emulation);
+    pub fn apply_gate(&self) {
         let cap = p2p_go::capability();
         if cap.can_use_p2p() {
             self.state.blocked.set(false);
-            self.state.mode.set(Some(SendLinkMode::P2pGo));
+            self.state.banner.set_revealed(false);
             self.state.render_header();
             tracing::info!(
                 "[SEND-PANEL] P2P 可用（{}），使用 Wi-Fi Direct 发送",
                 cap.ifname_or_unknown()
             );
             self.refresh();
-        } else if ap_emulation {
-            self.state.blocked.set(false);
-            self.state.mode.set(Some(SendLinkMode::ApEmulation));
-            self.state.render_header();
-            tracing::warn!(
-                "[SEND-PANEL] P2P 不可用（{}），按设置使用普通 AP 冒充",
-                cap.ifname_or_unknown()
-            );
-            self.refresh();
         } else {
-            self.state.mode.set(None);
             self.state.render_header();
             self.show_unsupported(&cap.unsupported_message());
         }
     }
 
-    /// P2P 不可用且用户未允许 AP 冒充：拦截，不扫描设备。
+    /// P2P 不可用：顶部横幅提示 + 保持拦截（不扫描设备）。
     pub fn show_unsupported(&self, message: &str) {
         self.state.blocked.set(true);
-        self.state.status.set_title("无法发送文件");
-        self.state.status.set_description(Some(&format!(
-            "{message}\n\n\
-             若仍想尝试，请在「设置 → 发送」中开启「用普通 AP 冒充 Wi-Fi Direct GO」。\n\
-             注意：该方式只是创建普通热点近似模拟 P2P GO，并非真实 P2P 网络，\
-             手机端可能拒绝连接或无法识别。"
-        )));
-        self.state.stack.set_visible_child_name("status");
-        tracing::warn!("[SEND-PANEL] P2P 不可用且未允许 AP 冒充: {message}");
+        self.state.banner.set_title(&format!("无法发送文件：{message}"));
+        self.state.banner.set_revealed(true);
+        tracing::warn!("[SEND-PANEL] P2P 不可用: {message}");
     }
 
     fn add_files(&self, mut files: Vec<PathBuf>) {
@@ -593,25 +613,23 @@ impl PanelState {
             .iter()
             .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
             .sum();
-        // 文件名只显示首个，数量/大小/建网方式分行显示（居中大字区）。
-        let first_name = files
-            .first()
+        // 文件名只显示首个，数量/大小单行显示（居中大字区）。
+        let first = files.first();
+        let first_name = first
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "尚未选择文件".to_string());
         self.file_name_label.set_label(&first_name);
-        let link = if self.mode.get() == Some(SendLinkMode::ApEmulation) {
-            "普通 AP 模拟"
-        } else if self.mode.get() == Some(SendLinkMode::P2pGo) {
-            "Wi-Fi Direct"
+        // 文件类型大图标：按首个文件的扩展名推断 gcontent type 再取对应图标，
+        // 无文件时回退到 text-x-generic-symbolic。
+        if let Some(p) = first {
+            let (content_type, _) = gio::content_type_guess(Some(p), None::<&[u8]>);
+            self.file_icon.set_from_gicon(&gio::content_type_get_icon(&content_type));
         } else {
-            ""
-        };
-        let meta = if link.is_empty() {
-            format!("{n} 个文件\n{}", notify::human_size(total))
-        } else {
-            format!("{n} 个文件\n{}\n{link}", notify::human_size(total))
-        };
+            self.file_icon.set_icon_name(Some("text-x-generic-symbolic"));
+        }
+        // 文件信息只显示数量与总大小，不再附带建网模式。
+        let meta = format!("{n} 个文件 · {}", notify::human_size(total));
         self.file_meta_label.set_label(&meta);
     }
 
@@ -641,7 +659,8 @@ impl PanelState {
         if self.closed.replace(true) {
             return; // 重复关闭只处理一次
         }
-        self.scan.stop();
+        *self.empty_deadline.borrow_mut() = None;
+        self.scan.borrow().stop();
         if let Some(cb) = self.on_close.borrow().as_ref() {
             cb();
         }
@@ -664,20 +683,29 @@ impl PanelState {
         *self.cancel.borrow_mut() = None; // 重置面板任务状态，允许下次选设备
         *self.active_addr.borrow_mut() = None;
         self.finished.set(false);
-        self.send_status_label.set_label("等待选择设备");
-        // 清空 UI 设备列表，切回"正在发现设备"；后端重新发现的设备由定时器的
-        // latest_list() 读到非空列表后调用 update_list 重建（见 update_list 的空列表分支）。
+        // 清空 UI 设备列表，提示「正在发现设备」；后端重新发现的设备由定时器的
+        // latest_list() 读到非空列表后调用 update_list 重建。
         self.devices.borrow_mut().clear();
         clear_list(self);
         self.rows.borrow_mut().clear();
         self.arrows.borrow_mut().clear();
-        self.status.set_title("正在发现设备");
-        self.status.set_description(Some("请确保手机开启互传接收，并打开蓝牙"));
-        self.stack.set_visible_child_name("status");
-        // 丢弃 reset 前积压的旧推送，避免旧设备短暂闪回；随后 reset 让扫描线程
-        // 清空内部列表并推一条空列表，重新发现的设备再由定时器读到非空列表重建。
-        let _ = self.scan.latest_list();
-        self.scan.reset();
+        self.suffix_boxes.borrow_mut().clear();
+        self.send_status_label.set_label("正在发现设备，请确保手机开启互传接收并打开蓝牙");
+        // 若之前因空列表 20 秒停了扫描，刷新时重新 spawn 一个控制器替换旧的
+        // （旧控制器 Drop 会再 stop 一次，无害），否则只 reset 复用现有线程。
+        if self.scan_stopped.get() {
+            *self.scan.borrow_mut() = spawn_scan_continuous(self.own_name.clone());
+            self.scan_stopped.set(false);
+            tracing::info!("[SEND-PANEL] 刷新：重启已停止的扫描线程");
+        } else {
+            // 丢弃 reset 前积压的旧推送，避免旧设备短暂闪回。
+            let _ = self.scan.borrow().latest_list();
+            self.scan.borrow().reset();
+        }
+        // 重启空列表 20 秒计时（刷新后仍为空则要重新倒数）。
+        *self.empty_deadline.borrow_mut() = Some(
+            Instant::now() + std::time::Duration::from_secs(20),
+        );
         tracing::info!("[SEND-PANEL] 刷新：清空设备列表重新扫描（不影响在途任务）");
     }
 
@@ -702,25 +730,50 @@ impl PanelState {
         clear_list(self);
         self.rows.borrow_mut().clear();
         self.arrows.borrow_mut().clear();
+        self.suffix_boxes.borrow_mut().clear();
         if found.is_empty() {
-            self.status.set_title("没有发现设备");
-            self.status
-                .set_description(Some("点「刷新」重试，或确认手机正在互传接收页面"));
-            self.stack.set_visible_child_name("status");
+            self.send_status_label
+                .set_label("没有发现设备，点「刷新」重试或确认手机正在互传接收页面");
             return;
         }
-        self.stack.set_visible_child_name("devices");
+        // 设备已出现：永久取消空列表 20 秒计时（列表累积式，之后不会再变空）。
+        *self.empty_deadline.borrow_mut() = None;
+        // 从「正在发现设备 / 没有发现设备」切回常规提示。
+        // 发送中或终态走上面的 busy() 分支提前返回，不会到这里，故不会覆盖发送状态。
+        self.send_status_label.set_label("等待选择设备");
 
         for d in found {
             let row = adw::ActionRow::new();
+            // 设备信息三行：设备名称（title）、MAC 地址、厂商 + 信号。
             row.set_title(&d.name);
             row.set_subtitle(&device_detail(d));
-            // 副标题强制单行省略：选中后 suffix 变宽（进度环+状态文字），
-            // 若允许换行会把行撑高，连带 prefix 图标重新居中而位移。
-            row.set_subtitle_lines(1);
+            row.set_subtitle_lines(2);
             row.add_prefix(&brand_image(d.brand));
+            // 固定宽度后缀容器：未选中态内容只有箭头（右对齐，左侧留白），
+            // 发送/终态替换为状态文字+进度环，容器宽度不变 → 左侧标题可用宽度恒定。
+            let suffix_box = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .halign(gtk::Align::End)
+                .spacing(8)
+                .build();
+            suffix_box.set_size_request(SUFFIX_WIDTH, -1);
+            // 两个固定槽：状态文字槽（发送时才填）+ 48px 图标槽。
+            // 箭头与进度环都放在 icon_slot 里居中，中心点完全重合。
+            let status_slot = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .halign(gtk::Align::Center)
+                .build();
+            status_slot.set_size_request(STATUS_SLOT_WIDTH, -1);
+            let icon_slot = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .halign(gtk::Align::Center)
+                .build();
+            icon_slot.set_size_request(ICON_SLOT_WIDTH, -1);
             let arrow = next_arrow_image();
-            row.add_suffix(&arrow);
+            icon_slot.append(&arrow);
+            suffix_box.append(&status_slot);
+            suffix_box.append(&icon_slot);
+            row.add_suffix(&suffix_box);
             row.set_activatable(true);
 
             let s = self.clone();
@@ -729,6 +782,10 @@ impl PanelState {
             self.list.add(&row);
             self.list_rows_insert(&d.address, row.downgrade());
             self.arrows.borrow_mut().insert(d.address.clone(), arrow);
+            self.suffix_boxes.borrow_mut().insert(
+                d.address.clone(),
+                RowSuffix { status_slot, icon_slot },
+            );
         }
     }
 
@@ -738,22 +795,25 @@ impl PanelState {
         let Some(row) = self.list_rows_get(address) else {
             return;
         };
+        // 后缀容器在行的整个生命周期内不变；状态文字/进度环/箭头都塞进它。
+        let Some(suffix) = self.suffix_boxes.borrow().get(address).cloned() else {
+            return;
+        };
         // 若该行已有上次任务的进度控件，先移除，避免重复堆叠。
         if let Some(old) = self.rows.borrow_mut().remove(address) {
             for w in [old.status.upcast_ref::<gtk::Widget>().clone(),
                       old.overlay.upcast_ref::<gtk::Widget>().clone()] {
                 if w.parent().is_some() {
-                    row.remove(&w);
+                    w.parent().unwrap().downcast::<gtk::Box>().unwrap().remove(&w);
                 }
             }
             row.set_activatable(true);
         }
         // 设备名/副标题保持显示（用户要求不隐藏）；只移除「下一步」箭头，
-        // 腾出后缀空间装状态文字+环+✕。箭头引用从 arrows map 里取（ActionRow
-        // 的 suffix 不在 last_child() 上，必须用显式保存的引用）。
+        // 腾出图标槽装进度环+✕。箭头引用从 arrows map 里取。
         if let Some(arrow) = self.arrows.borrow().get(address) {
             if arrow.parent().is_some() {
-                row.remove(arrow);
+                suffix.icon_slot.remove(arrow);
             }
         }
         let status = gtk::Label::builder()
@@ -761,6 +821,8 @@ impl PanelState {
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .max_width_chars(28)
             .wrap(false)
+            .width_request(STATUS_SLOT_WIDTH)
+            .xalign(1.0) // 文字右对齐，靠近进度环
             .build();
         // 环形进度：百分比 + 终态标志由闭包共享，重绘只读这两个 Cell。
         let pct = Rc::new(Cell::new(0u8));
@@ -875,8 +937,12 @@ impl PanelState {
         overlay.set_child(Some(&ring));
         overlay.add_overlay(&terminal_icon);
         overlay.add_overlay(&cancel_btn);
-        row.add_suffix(&status);
-        row.add_suffix(&overlay);
+        // 覆盖层撑满 48px 图标槽后再把内部 48px 环居中，中心与箭头一致。
+        overlay.set_hexpand(true);
+        overlay.set_halign(gtk::Align::Center);
+        status.set_xalign(1.0); // 文字右对齐，靠近图标槽
+        suffix.status_slot.append(&status);
+        suffix.icon_slot.append(&overlay);
         row.set_activatable(false); // 发送中不再允许点选该行
         self.rows.borrow_mut().insert(
             address.to_string(),
@@ -896,7 +962,7 @@ impl PanelState {
     /// 取消终态：把行恢复成发送前的样子（进度覆盖层移除、箭头回来），
     /// 但保留状态标签（显示「已取消」文字）。行的可点击性由调用方恢复。
     fn restore_row_before_send(&self, address: &str) {
-        let Some(row) = self.list_rows_get(address) else {
+        let Some(suffix) = self.suffix_boxes.borrow().get(address).cloned() else {
             return;
         };
         // 保留 rows 里的记录：下次重发时 install_row_progress 要靠它清掉
@@ -905,13 +971,13 @@ impl PanelState {
             // 移除进度环 + 取消按钮覆盖层；保留 status 标签（用户要看到「已取消」）。
             let overlay = old.overlay.upcast_ref::<gtk::Widget>().clone();
             if overlay.parent().is_some() {
-                row.remove(&overlay);
+                suffix.icon_slot.remove(&overlay);
             }
         }
         // 恢复「下一步」箭头（发送前状态）：从 arrows map 取同一个引用。
         if let Some(arrow) = self.arrows.borrow().get(address) {
             if arrow.parent().is_none() {
-                row.add_suffix(arrow);
+                suffix.icon_slot.append(arrow);
             }
         }
     }
@@ -929,7 +995,6 @@ impl PanelState {
         }
         // 发送期间设备列表继续刷新：update_list 会保留行内进度控件，
         // 只更新 RSSI 副标题。
-        let mode = self.mode.get().unwrap_or(SendLinkMode::ApEmulation);
         self.finished.set(false);
         *self.active_addr.borrow_mut() = Some(device.address.clone());
         let preparing = format!("已选择 {}，正在准备发送…", device.name);
@@ -941,20 +1006,13 @@ impl PanelState {
         *self.cancel.borrow_mut() = Some(cancel.clone());
 
         if let Some(cb) = self.on_selected.borrow().as_ref() {
-            cb(
-                device,
-                &self.files.borrow(),
-                mode,
-                self.allow_ap.get(),
-                cancel,
-            );
+            cb(device, &self.files.borrow(), cancel);
         }
         tracing::info!(
-            "[SEND] 选中设备 {} ({})，{} 个文件待发送，模式={}",
+            "[SEND] 选中设备 {} ({})，{} 个文件待发送",
             device.name,
             device.address,
-            self.files.borrow().len(),
-            mode.label()
+            self.files.borrow().len()
         );
     }
 
@@ -968,13 +1026,13 @@ impl PanelState {
     }
 }
 
-/// 设备行副标题：品牌 · 地址 · RSSI。
+/// 设备行副标题（两行）：第 1 行 MAC 地址，第 2 行 厂商 · 信号。
 fn device_detail(d: &FoundDevice) -> String {
     let brand = d.brand_label();
     if d.rssi == 0 {
-        format!("{brand} · {}", d.address)
+        format!("{}\n{brand}", d.address)
     } else {
-        format!("{brand} · {} · {} dBm", d.address, d.rssi)
+        format!("{}\n{brand} · {} dBm", d.address, d.rssi)
     }
 }
 

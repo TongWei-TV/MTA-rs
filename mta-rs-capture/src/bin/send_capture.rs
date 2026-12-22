@@ -66,7 +66,6 @@ async fn main() -> Result<()> {
         device,
         files: vec![file],
         sender_name: mta_rs_core::system_device_name(),
-        ap_p2p_emulation: true,
         auto_resend_credentials: true,
         cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
@@ -77,19 +76,17 @@ async fn main() -> Result<()> {
     while !finished {
         match tokio::time::timeout(Duration::from_secs(240), rx.recv()).await {
             Ok(Ok(ev)) => match ev {
-                Event::Preparing { device, mode } => {
-                    println!("[CAP][SEND-EVT] Preparing: {device} mode={}", mode.label())
+                Event::Preparing { device } => {
+                    println!("[CAP][SEND-EVT] Preparing: {device}")
                 }
                 Event::WaitingReceiver {
                     port,
                     ip,
                     ssid,
                     psk,
-                    mode,
                 } => {
                     println!(
-                        "[CAP][SEND-EVT] WaitingReceiver: port={port} ip={ip} ssid={ssid} psk={psk} mode={}",
-                        mode.label()
+                        "[CAP][SEND-EVT] WaitingReceiver: port={port} ip={ip} ssid={ssid} psk={psk}"
                     );
                 }
                 Event::RequestSent => println!("[CAP][SEND-EVT] sendRequest 已发出"),

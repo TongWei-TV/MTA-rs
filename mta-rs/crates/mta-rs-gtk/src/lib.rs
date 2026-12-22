@@ -260,7 +260,6 @@ impl Ui {
                             device: intent.device.clone(),
                             files: intent.files.clone(),
                             sender_name: intent.sender_name.clone(),
-                            ap_p2p_emulation: intent.ap_p2p_emulation,
                             auto_resend_credentials: intent.auto_resend_credentials,
                             cancel: intent.cancel.clone(),
                         },
@@ -285,32 +284,17 @@ impl Ui {
                         let mut wss_started = false;
                         while let Ok(ev) = ev_rx.recv().await {
                             match ev {
-                                mta_rs_sender::Event::Preparing { device, mode } => {
-                                    let text = if mode.is_emulation() {
-                                        format!(
-                                            "正在用「普通 AP 近似 P2P GO」创建热点，等待 {device} 加入…\n\
-                                             （非真实 Wi-Fi Direct，手机端可能拒绝连接）"
-                                        )
-                                    } else {
-                                        format!(
-                                            "正在建立 Wi-Fi Direct（P2P GO），等待 {device} 加入…"
-                                        )
-                                    };
+                                mta_rs_sender::Event::Preparing { device } => {
+                                    let text = format!(
+                                        "正在建立 Wi-Fi Direct（P2P GO），等待 {device} 加入…"
+                                    );
                                     let _ = status_tx.try_send(SendStatus::stage(text, "创建传输通道…"));
                                 }
-                                mta_rs_sender::Event::WaitingReceiver { port, ip, ssid, psk, mode } => {
+                                mta_rs_sender::Event::WaitingReceiver { port, ip, ssid, psk } => {
                                     wss_started = true;
-                                    let text = if mode.is_emulation() {
-                                        format!(
-                                            "凭据已写入：WiFi {ssid} 密码 {psk}，等待手机连接 {ip}:{port}…\n\n\
-                                             ⚠ 当前为普通 AP 近似 P2P GO（非真实 Wi-Fi Direct）。\
-                                             若手机提示无法加入热点或不发起传输，属该方案已知限制。"
-                                        )
-                                    } else {
-                                        format!(
-                                            "凭据已写入：WiFi {ssid} 密码 {psk}，等待手机连接 {ip}:{port}…"
-                                        )
-                                    };
+                                    let text = format!(
+                                        "凭据已写入：WiFi {ssid} 密码 {psk}，等待手机连接 {ip}:{port}…"
+                                    );
                                     let _ = status_tx.try_send(SendStatus::stage(text, "等待设备接入…"));
                                 }
                                 mta_rs_sender::Event::RequestSent => {
@@ -332,7 +316,7 @@ impl Ui {
                                 }
                                 mta_rs_sender::Event::Completed => {
                                     let _ = status_tx.try_send(SendStatus::terminal(
-                                        "✓ 发送完成，对端已确认",
+                                        "发送完成，对端已确认",
                                         "发送成功",
                                         TerminalKind::Success,
                                     ));
@@ -347,7 +331,7 @@ impl Ui {
                                         _ => "发送失败",
                                     };
                                     let _ = status_tx.try_send(SendStatus::terminal(
-                                        format!("✗ 对端拒绝: {reason}"),
+                                        format!("对端拒绝: {reason}"),
                                         row,
                                         TerminalKind::Fail,
                                     ));
@@ -355,7 +339,7 @@ impl Ui {
                                 }
                                 mta_rs_sender::Event::Incomplete => {
                                     let _ = status_tx.try_send(SendStatus::terminal(
-                                        "✗ 对端报告文件未收齐",
+                                        "对端报告文件未收齐",
                                         "文件传输缺失",
                                         TerminalKind::Fail,
                                     ));
@@ -384,7 +368,7 @@ impl Ui {
                                         "服务异常"
                                     };
                                     let _ = status_tx.try_send(SendStatus::terminal(
-                                        format!("✗ 发送失败: {brief}"),
+                                        format!("发送失败: {brief}"),
                                         row,
                                         TerminalKind::Fail,
                                     ));

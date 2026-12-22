@@ -1,10 +1,9 @@
-//! WiFi 建网（发送方角色）：优先真实 Wi-Fi Direct GO，回退普通 AP。
+//! WiFi 建网（发送方角色）：建立真实 Wi-Fi Direct GO。
 //!
-//! - 网卡支持 P2P：用 wpa_supplicant 建 autonomous P2P GO，读取实际 SSID/BSSID/PSK，
-//!   配置 `192.168.49.1/24` 并启动 dnsmasq DHCP；
-//! - 网卡不支持且用户显式允许：用 NetworkManager 热点 AP 近似 P2P GO。
+//! 网卡支持 P2P 时，用 wpa_supplicant 建 autonomous P2P GO，读取实际 SSID/BSSID/PSK，
+//! 配置 `192.168.49.1/24` 并启动 dnsmasq DHCP。
 //!
-//! 凭据（SSID/PSK/ID/freq）持久化在 `p2p_group.json`，两条路径共用。
+//! 凭据（SSID/PSK/ID/freq）持久化在 `p2p_group.json`。
 //!
 //! 频段选择：优先 5GHz（依据 `iw list` 实际能力、排除 DFS/disabled），
 //! 不支持 5GHz 时回退 2.4GHz ch1；`MTA_P2P_CHANNEL` 可显式覆盖。
@@ -15,7 +14,6 @@
 use anyhow::{anyhow, Context};
 use mta_rs_core::client_name;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::process::Command;
@@ -28,45 +26,18 @@ pub struct GroupInfo {
     pub id: String,
     pub ssid: String,
     pub psk: String,
-    /// AP/P2P 接口自身的 MAC（接收端按 BSSID 精确连接）。
+    /// P2P 接口自身的 MAC（接收端按 BSSID 精确连接）。
     pub mac: String,
     /// 主接口 P2P Device Address（Android P2P fast-connect 按此找 peer）。
-    /// 仅 root helper 建组时与 BSSID 不同；本地建组/AP 模式回退为与 mac 相同。
+    /// 仅 root helper 建组时与 BSSID 不同；本地建组回退为与 mac 相同。
     /// 用于"先 BSSID、失败后重发 p2p_dev_addr"的凭据重发策略。
     pub p2p_dev_addr: String,
-    /// 本机热点 IP（NM shared 默认 10.42.0.1）。
+    /// 本机热点 IP。
     pub ip: String,
-    /// 热点接口名（AP 模式就是物理网卡，如 wlp2s0）。
+    /// P2P 组接口名。
     pub ifname: String,
     /// 实际工作频率（MHz），写入 P2pInfo.freq。
     pub freq: u32,
-}
-
-const AP_CONNECTION: &str = "mta-rs-ap";
-/// 上次被临时关闭 autoconnect 的 WiFi 连接（stop_group 时恢复）。
-static DISABLED_WIFI: Mutex<Vec<String>> = Mutex::new(Vec::new());
-static AP_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-/// 发送数据面使用的建网方式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SendLinkMode {
-    /// 标准 Wi-Fi Direct（P2P GO）。
-    P2pGo,
-    /// 本机不支持 P2P 时，经用户显式允许后用普通 AP 近似 P2P GO。
-    ApEmulation,
-}
-
-impl SendLinkMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::P2pGo => "Wi-Fi Direct (P2P GO)",
-            Self::ApEmulation => "普通 AP 近似 P2P GO",
-        }
-    }
-
-    pub fn is_emulation(self) -> bool {
-        matches!(self, Self::ApEmulation)
-    }
 }
 
 /// 本机无线网卡的 P2P 能力。
@@ -88,16 +59,11 @@ impl P2pCapability {
     /// 真 GO 由 root helper（`p2p_helper::create_group`，D-Bus `CreateGroup`）
     /// 建立，本进程不需要 CAP_NET_ADMIN；只有 helper 不可用时的本地回退
     /// `start_p2p_group` 才需要网络配置权限，而那条路径的失败由发送服务在
-    /// 运行时处理（helper → 本地 → AP 回退，见 sender/service.rs::run_inner）。
+    /// 运行时处理（helper → 本地回退，见 sender/service.rs::run_inner）。
     /// 因此这里只看硬件能力，与 CLI 发送路径一致——CLI 没有前置权限门控，
     /// 直接把建网决定交给后端。
     pub fn can_use_p2p(&self) -> bool {
         self.supports_p2p == Some(true)
-    }
-
-    /// 不支持/未知 P2P 时，用户必须显式开启「用普通 AP 冒充」才能继续。
-    pub fn requires_ap_emulation(&self) -> bool {
-        !self.can_use_p2p()
     }
 
     pub fn ifname_or_unknown(&self) -> &str {
@@ -108,9 +74,8 @@ impl P2pCapability {
     pub fn unsupported_message(&self) -> String {
         match (&self.ifname, self.supports_p2p) {
             (Some(ifname), Some(false)) => format!(
-                "无线网卡 {ifname} 不支持 Wi-Fi Direct（P2P）模式，无法按标准流程发送文件。\n\n\
-                 本机当前只能使用普通 AP 近似 P2P GO，而这并非真实 P2P 网络，\
-                 接收端端可能拒绝连接或无法识别。"
+                "无线网卡 {ifname} 不支持 Wi-Fi Direct（P2P）模式，无法通过 P2P 发送文件。\n\n\
+                 请换用支持 Wi-Fi Direct（P2P）的无线网卡。"
             ),
             (Some(ifname), None) => format!(
                 "无法探测无线网卡 {ifname} 的 P2P 能力（缺少 iw 或驱动未报告模式）。\n\n\
@@ -240,7 +205,7 @@ pub fn freq_to_channel(freq: u32) -> u32 {
 pub fn unsupported_message(ifname: &str) -> String {
     format!(
         "无线网卡 {ifname} 不支持 Wi-Fi Direct（P2P）模式。\n\n\
-         请改用支持 P2P 的无线网卡，或在设置中显式开启「用普通 AP 冒充 Wi-Fi Direct GO」。"
+         请改用支持 P2P 的无线网卡。"
     )
 }
 
@@ -528,45 +493,6 @@ async fn nmcli(args: &[&str], timeout: Duration) -> anyhow::Result<std::process:
         .with_context(|| format!("调用 nmcli {} 失败", args.join(" ")))
 }
 
-fn short_err(out: &std::process::Output) -> String {
-    let s = if out.stderr.is_empty() {
-        String::from_utf8_lossy(&out.stdout)
-    } else {
-        String::from_utf8_lossy(&out.stderr)
-    };
-    s.replace('\n', " ").chars().take(200).collect()
-}
-
-/// 建网（生产路径）：统一用 NetworkManager 热点 AP 模式（近似 P2P GO）。
-///
-/// 采集专用开关 `MTA_SEND_CAPTURE=1` 会注入合成组（不真起热点），
-/// 仅用于抓 BLE/WSS 数据，不影响正常发送。
-pub async fn start_group(ifname: &str, _timeout: Duration) -> anyhow::Result<GroupInfo> {
-    if std::env::var("MTA_SEND_CAPTURE").as_deref() == Ok("1") {
-        let g = synthetic_group_for_capture(ifname);
-        info!("[CAP][SEND-P2P] 注入合成组（采集专用）: {:?}", g);
-        return Ok(g);
-    }
-
-    let mut group = prepare_group(ifname).await;
-    activate_group(&mut group).await?;
-    Ok(group)
-}
-
-/// 仅采集用：合成一个不真建热点的组，接收端连不上 → WSS 超时，正好作为采集终点。
-fn synthetic_group_for_capture(ifname: &str) -> GroupInfo {
-    GroupInfo {
-        id: "0000000000000000".into(),
-        ssid: "DIRECT-MTA-CAPTURE".into(),
-        psk: "12345678".into(),
-        mac: "00:11:22:33:44:55".into(),
-        p2p_dev_addr: "00:11:22:33:44:55".into(),
-        ip: "192.168.137.1".into(),
-        ifname: format!("p2p-{ifname}-0"),
-        freq: 2412,
-    }
-}
-
 /// 第一步：准备热点凭据（不启动热点，避免 BLE 连接被 WiFi 切换打断）。
 ///
 /// 行为对齐真机：分组是本机的，未删除前复用同一份 SSID/PSK/ID。
@@ -579,7 +505,7 @@ pub async fn prepare_group(ifname: &str) -> GroupInfo {
     // 对齐真机「P2pInfo.id 不随 P2P 分组重建而变」的行为。
     // 注意：进程重启后会换新（真机同样如此）。
     let device_id = crate::device_id::local_device_id();
-    // AP 兜底仍需要一个具体信道；P2P helper/本地建组会按频段重新选路并回读实际频率。
+    // P2P helper/本地建组会按频段重新选路并回读实际频率；这里先给一个兜底信道。
     let fallback_freq = channel_to_freq(ap_channel());
 
     // 处理重置请求（只重建 SSID/PSK，设备 ID 不变）
@@ -1075,8 +1001,7 @@ fn configure_go_network(group_ifname: &str) -> anyhow::Result<()> {
     run_ip(&["addr", "replace", cidr.as_str(), "dev", group_ifname]).map_err(|e| {
         anyhow!(
             "配置 P2P GO 地址 {ip}/24 失败: {e}。\n\
-             P2P GO 需要 root 或 CAP_NET_ADMIN；没有权限时请在设置中开启\
-             「用普通 AP 冒充 Wi-Fi Direct GO」，或让系统网络管理器接管该接口。"
+             P2P GO 需要 root 或 CAP_NET_ADMIN，请以具备网络管理权限的方式运行本程序。"
         )
     })?;
 
@@ -1092,9 +1017,8 @@ fn configure_go_network(group_ifname: &str) -> anyhow::Result<()> {
     if let Ok(Some(status)) = child.try_wait() {
         anyhow::bail!(
             "DHCP 服务 {dnsmasq} 启动后立即退出（{status}）。\
-             P2P GO 绑定 DHCP 端口需要 root/CAP_NET_ADMIN；\
-             没有权限时请开启「用普通 AP 冒充 Wi-Fi Direct GO」，\
-             或以具备网络管理权限的方式运行本程序。"
+             P2P GO 绑定 DHCP 端口需要 root/CAP_NET_ADMIN，\
+             请以具备网络管理权限的方式运行本程序。"
         );
     }
     *DHCP_CHILD.lock().unwrap() = Some(child);
@@ -1145,148 +1069,6 @@ fn run_ip(args: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 第二步：真正启动 NM 热点，并读回实际信道频率写入 group.freq。
-pub async fn activate_group(group: &mut GroupInfo) -> anyhow::Result<()> {
-    info!("[AP] 启动 NetworkManager 热点（AP 模式，近似 P2P GO）…");
-
-    // 记录并临时关闭其它 WiFi 连接的 autoconnect，防止会话中被切走（PROGRESS §18.14）。
-    let mut disabled = Vec::new();
-    if let Ok(out) = nmcli(&["-t", "-f", "NAME,TYPE", "con", "show"], Duration::from_secs(15)).await {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            if let Some((name, ty)) = line.split_once(':') {
-                if ty == "wifi" && name != AP_CONNECTION {
-                    let _ = nmcli(
-                        &["connection", "modify", name, "connection.autoconnect", "no"],
-                        Duration::from_secs(10),
-                    ).await;
-                    disabled.push(name.to_string());
-                }
-            }
-        }
-    }
-    *DISABLED_WIFI.lock().unwrap() = disabled;
-
-    let _ = nmcli(&["connection", "delete", AP_CONNECTION], Duration::from_secs(15)).await;
-
-    // 信道来源以 group.freq 为准（它可能是环境显式指定、也可能是持久化分组里的值），
-    // 反推回信道号后起热点，保证「热点实际信道」与「写进 P2pInfo 的 freq」一致。
-    let ch = freq_to_channel(group.freq);
-    let band = if ch <= 14 { "bg" } else { "a" };
-    let add = nmcli(
-        &["connection", "add", "type", "wifi", "ifname", &group.ifname,
-          "con-name", AP_CONNECTION, "ssid", &group.ssid],
-        Duration::from_secs(20),
-    ).await?;
-    if !add.status.success() {
-        return Err(anyhow!("建立热点配置失败: {}", short_err(&add)));
-    }
-
-    let psk = group.psk.clone();
-    let mac = group.mac.clone();
-    let ch_s = ch.to_string();
-    // 注意：AP 模式不能设 802-11-wireless.bssid（那是 station 模式指定目标 AP 的），
-    // 也不能让它随机 MAC——用 cloned-mac-address 固定为物理 MAC，
-    // 否则 hostapd 实际 BSSID 与我们写进 P2pInfo 的不一致，接收端连不上。
-    let mod_out = nmcli(
-        &["connection", "modify", AP_CONNECTION,
-          "802-11-wireless.mode", "ap",
-          "802-11-wireless.band", band,
-          "802-11-wireless.channel", &ch_s,
-          "802-11-wireless.cloned-mac-address", &mac,
-          "wifi-sec.key-mgmt", "wpa-psk",
-          "wifi-sec.psk", &psk,
-          "ipv4.method", "shared",
-          "connection.autoconnect", "yes",
-          "connection.autoconnect-priority", "999"],
-        Duration::from_secs(20),
-    ).await?;
-    if !mod_out.status.success() {
-        return Err(anyhow!("配置热点失败: {}", short_err(&mod_out)));
-    }
-
-    let up = nmcli(
-        &["connection", "up", AP_CONNECTION],
-        Duration::from_secs(30),
-    ).await?;
-    if !up.status.success() {
-        return Err(anyhow!("启动热点失败: {}", short_err(&up)));
-    }
-    AP_ACTIVE.store(true, Ordering::SeqCst);
-
-    // 等 NM 分配 10.42.x 地址（最多 15s）
-    for _ in 0..30 {
-        if let Some(ip) = local_ip(&group.ifname).await {
-            if ip.starts_with("10.42.") {
-                group.ip = ip.clone();
-                info!("[AP] 热点已启动: {} / {} / {} ({}MHz)", group.ssid, group.ifname, ip, group.freq);
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-
-    // 读回实际信道频率 + BSSID（iw dev <if> info: "addr XX:XX" / "channel N (XXXX MHz)"）。
-    // 关键：写进 P2pInfo 的 mac 必须是 hostapd 实际广播的 BSSID，
-    // 否则接收端按错误 BSSID 关联，表现为"密码正确却连不上"。
-    if let Some((freq, bssid)) = actual_freq_and_bssid(&group.ifname).await {
-        if freq != 0 {
-            if freq != group.freq {
-                info!("[AP] 实际信道频率修正: {} → {} MHz", group.freq, freq);
-            }
-            group.freq = freq;
-        }
-        if !bssid.is_empty() {
-            if bssid != group.mac {
-                info!("[AP] 实际 BSSID 修正: {} → {}", group.mac, bssid);
-                group.mac = bssid;
-                // 同步持久化，避免下次复用旧 BSSID（cloned-mac-address 已固定，理论上不会走到这）。
-                let stored = crate::p2p_group::StoredGroup {
-                    id: group.id.clone(),
-                    ssid: group.ssid.clone(),
-                    psk: group.psk.clone(),
-                    // 身份用物理网卡 MAC，而不是 GO/AP 的实际 BSSID。
-                    nic: crate::p2p_group::NicIdentity {
-                        mac: physical_mac(&group.ifname),
-                        ifname: group.ifname.clone(),
-                    },
-                };
-                let _ = crate::p2p_group::save(&stored);
-            }
-        }
-    }
-    info!("[AP] 最终凭据: id={} ssid={} bssid={} freq={}MHz",
-        group.id, group.ssid, group.mac, group.freq);
-    Ok(())
-}
-
-/// 从 `iw dev <if> info` 解析实际频率（MHz）和 BSSID（addr 行）。
-async fn actual_freq_and_bssid(ifname: &str) -> Option<(u32, String)> {
-    let out = Command::new("/usr/sbin/iw")
-        .args(["dev", ifname, "info"])
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut freq = 0u32;
-    let mut bssid = String::new();
-    for line in text.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("addr ") {
-            bssid = rest.split_whitespace().next().unwrap_or("").to_string();
-        }
-        for token in t.split_whitespace() {
-            if token.ends_with("MHz)") {
-                let s = token.trim_end_matches("MHz)").trim_start_matches('(');
-                if let Ok(f) = s.parse::<u32>() {
-                    freq = f;
-                }
-            }
-        }
-    }
-    Some((freq, bssid))
-}
-
 /// 读物理（永久）MAC：/sys/class/net/<if>/address。
 /// 注意 own_bssid()（ip link）可能读到 NM 随机化后的临时 MAC，不能用于 AP BSSID。
 fn physical_mac(ifname: &str) -> String {
@@ -1328,21 +1110,7 @@ fn is_valid_mac(mac: &str) -> bool {
         })
 }
 
-async fn local_ip(ifname: &str) -> Option<String> {
-    let out = Command::new("ip")
-        .args(["-4", "-o", "addr", "show", "dev", ifname])
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.split_whitespace()
-        .find(|s| s.contains('/'))
-        .and_then(|s| s.split('/').next())
-        .map(|s| s.to_string())
-}
-
-/// 取接口 MAC（即 AP 的 BSSID）。
+/// 取接口 MAC。
 pub async fn own_bssid(ifname: &str) -> String {
     let out = Command::new("ip")
         .args(["-o", "link", "show", "dev", ifname])
@@ -1361,7 +1129,7 @@ pub async fn own_bssid(ifname: &str) -> String {
     "00:00:00:00:00:00".to_string()
 }
 
-/// 结束会话：拆 P2P 组或 AP，恢复原 WiFi 自动连接。
+/// 结束会话：拆 P2P 组，恢复原 WiFi 自动连接。
 pub async fn stop_group(_ifname: &str) {
     let p2p = P2P_SESSION.lock().unwrap().take();
     if let Some(mut st) = p2p {
@@ -1400,18 +1168,6 @@ pub async fn stop_group(_ifname: &str) {
         info!("[P2P-GO] 组 {} 已移除，NM 托管已恢复", st.group_ifname);
     }
 
-    if AP_ACTIVE.swap(false, Ordering::SeqCst) {
-        let _ = nmcli(&["connection", "down", AP_CONNECTION], Duration::from_secs(20)).await;
-        let _ = nmcli(&["connection", "delete", AP_CONNECTION], Duration::from_secs(15)).await;
-        let disabled: Vec<String> = DISABLED_WIFI.lock().unwrap().drain(..).collect();
-        for name in disabled {
-            let _ = nmcli(
-                &["connection", "modify", &name, "connection.autoconnect", "yes"],
-                Duration::from_secs(10),
-            ).await;
-        }
-        info!("[AP] 热点已拆除，其它 WiFi 连接 autoconnect 已恢复");
-    }
 }
 
 #[cfg(test)]

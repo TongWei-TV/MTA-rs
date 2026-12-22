@@ -344,7 +344,6 @@ pub fn send(files: &[String], opts: &Opts) -> Result<()> {
     } else {
         cfg.device_name.clone()
     };
-    let ap_p2p_emulation = has_opt(opts, "ap-emulation") || cfg.ap_p2p_emulation;
 
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -379,7 +378,6 @@ pub fn send(files: &[String], opts: &Opts) -> Result<()> {
             device: device.clone(),
             files: paths.clone(),
             sender_name: sender_name.clone(),
-            ap_p2p_emulation,
             auto_resend_credentials: cfg.auto_resend_credentials,
             cancel: cancel.clone(),
         };
@@ -393,8 +391,8 @@ pub fn send(files: &[String], opts: &Opts) -> Result<()> {
         let mut completed = false;
         while let Ok(ev) = rx.recv_blocking() {
             match ev {
-                SendEvent::Preparing { device, mode } => {
-                    println!("[准备] {device} 模式={}", mode.label())
+                SendEvent::Preparing { device } => {
+                    println!("[准备] {device}")
                 }
                 SendEvent::WaitingReceiver { port, ip, ssid, psk, .. } => {
                     println!("[等待] {ip}:{port} SSID={ssid} PASS={psk}（等接收端进入接收界面并连接）");
@@ -573,7 +571,6 @@ pub fn config(args: &[String]) -> Result<()> {
             println!("encrypt_receive  = {}", c.encrypt_receive);
             println!("autostart        = {}", mta_rs_core::config::autostart_enabled());
             println!("device_name      = {}", c.device_name);
-            println!("ap_p2p_emulation = {}", c.ap_p2p_emulation);
             println!(
                 "auto_resend_credentials = {}",
                 c.auto_resend_credentials
@@ -597,7 +594,6 @@ pub fn config(args: &[String]) -> Result<()> {
                 "encrypt_receive" => c.encrypt_receive.to_string(),
                 "autostart" => mta_rs_core::config::autostart_enabled().to_string(),
                 "device_name" => c.device_name.clone(),
-                "ap_p2p_emulation" => c.ap_p2p_emulation.to_string(),
                 "auto_resend_credentials" => c.auto_resend_credentials.to_string(),
                 "adv_brand" => format!("0x{:02x}", c.adv_brand),
                 "log_level" => c.log_level.to_string(),
@@ -634,16 +630,12 @@ pub fn config(args: &[String]) -> Result<()> {
                             .unwrap_or_else(|| "none".into())
                     );
                 }
-                "auto_accept"
-                | "encrypt_receive"
-                | "ap_p2p_emulation"
-                | "auto_resend_credentials" => {
+                "auto_accept" | "encrypt_receive" | "auto_resend_credentials" => {
                     let v = value.ok_or_else(|| anyhow!("{key} 需要 true/false"))?;
                     let b = parse_bool(&v)?;
                     match key.as_str() {
                         "auto_accept" => c.auto_accept = b,
                         "encrypt_receive" => c.encrypt_receive = b,
-                        "ap_p2p_emulation" => c.ap_p2p_emulation = b,
                         _ => c.auto_resend_credentials = b,
                     }
                     println!("{key} = {b}");

@@ -43,7 +43,7 @@ pub struct StoredGroup {
     pub nic: NicIdentity,
 }
 
-/// 分组配置文件名（P2P GO 与普通 AP 共用同一份凭据）。
+/// 分组配置文件名（P2P GO 凭据持久化）。
 pub const GROUP_FILE_NAME: &str = "p2p_group.json";
 /// 旧版文件名，仅用于兼容读取/迁移。
 pub const LEGACY_GROUP_FILE_NAME: &str = "ap_group.json";

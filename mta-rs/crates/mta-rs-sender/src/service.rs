@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use serde_json::json;
 use mta_rs_io::ble_client;
-use mta_rs_io::p2p_go::{self, SendLinkMode};
+use mta_rs_io::p2p_go;
 use mta_rs_io::sender_transport::{self, SenderConfig, SenderEvent};
 use mta_rs_io::scan::FoundDevice;
 
@@ -29,15 +29,13 @@ pub struct SendJob {
     pub files: Vec<PathBuf>,
     /// 写入 WSS `senderName`：设置里的自定义名，空则由调用方解析为系统设备名。
     pub sender_name: String,
-    /// 设置里是否允许不支持 P2P 时用普通 AP 冒充。
-    pub ap_p2p_emulation: bool,
     /// 设置里是否允许接收端未接入时自动重发凭据。
     pub auto_resend_credentials: bool,
     /// 用户取消发送（先发 status 再断网）。
     pub cancel: Arc<AtomicBool>,
 }
 
-/// 发送任务的后端控制句柄：登记当前 BLE 设备、P2P/AP 分组与 WSS 会话，
+/// 发送任务的后端控制句柄：登记当前 BLE 设备、P2P 分组与 WSS 会话，
 /// 分别提供取消动作与资源清理。
 #[derive(Clone)]
 pub struct SendControl {
@@ -97,7 +95,7 @@ impl SendControl {
         self.cleanup().await;
     }
 
-    /// 只释放资源：撤销 P2P/AP 分组并断开 BLE。正常退出、异常退出、取消后均可调用，
+    /// 只释放资源：撤销 P2P 分组并断开 BLE。正常退出、异常退出、取消后均可调用，
     /// 可重复调用。
     pub async fn cleanup(&self) {
         // WS 清理句柄只属于取消动作；资源清理阶段直接丢弃。
@@ -115,7 +113,6 @@ pub enum Event {
     /// 建网点中。
     Preparing {
         device: String,
-        mode: SendLinkMode,
     },
     /// BLE 凭据已写入，等待接收端连接。
     WaitingReceiver {
@@ -123,7 +120,6 @@ pub enum Event {
         ip: String,
         ssid: String,
         psk: String,
-        mode: SendLinkMode,
     },
     /// sendRequest 已发出。
     RequestSent,
@@ -168,32 +164,24 @@ async fn run_inner(job: SendJob, events: Sender<Event>, control: &SendControl) -
         let _ = events.try_send(e);
     };
 
-    // 面板与发送服务各探测一次：面板用于即时拦截，服务端用于按当前硬件复核，
-    // 避免用户在面板打开后换网卡/驱动造成模式不一致。
     let ifname = p2p_go::detect_wireless_ifname().ok_or_else(|| {
         emit(Event::Finished);
         anyhow!("没有找到可用的无线网卡，无法发送文件")
     })?;
     let cap = p2p_go::capability();
-    let mut mode = if cap.can_use_p2p() {
-        SendLinkMode::P2pGo
-    } else if job.ap_p2p_emulation {
-        SendLinkMode::ApEmulation
-    } else {
+    if !cap.can_use_p2p() {
         emit(Event::Failed {
             reason: format!(
-                "{} 请在「设置 → 发送」中开启「用普通 AP 冒充 Wi-Fi Direct GO」，\
-                 或换用支持 P2P 的无线网卡。",
+                "{} 请换用支持 Wi-Fi Direct（P2P）的无线网卡。",
                 cap.unsupported_message()
             ),
         });
         emit(Event::Finished);
-        return Err(anyhow!("网卡不支持 P2P 且未允许 AP 冒充"));
-    };
+        return Err(anyhow!("网卡不支持 Wi-Fi Direct（P2P）"));
+    }
 
     emit(Event::Preparing {
         device: job.device.name.clone(),
-        mode,
     });
 
     // 0) 先连 GATT、读 DeviceInfo（先于建组）：建组会切无线芯片，
@@ -232,101 +220,76 @@ async fn run_inner(job: SendJob, events: Sender<Event>, control: &SendControl) -
             .map(|k| format!("{}...(长度{})", &k[..k.len().min(20)], k.len()))
     );
 
-    // 1) 建网：优先真 P2P GO；失败且用户允许时自动回退普通 AP（本机常见：
-    //    wpa_cli/P2P 控制面不可用，或组接口地址/DHCP 需要 root 权限）。
+    // 1) 建网：真 P2P GO（root helper 优先，失败回退本地建组）。
     //    顺序：建网 → 等芯片稳定 → BLE 写凭据（接收端收到凭据后会立即连热点）。
     let mut via_helper = false;
-    let group = match mode {
-        SendLinkMode::P2pGo => {
-            let bands = preferred_bands(job.device.flags);
-            info!(
-                "[SEND-SVC] 对端 flags={:?}，创建 GO 频段尝试顺序={:?}",
-                job.device.flags, bands
-            );
-            // 优先 root helper：独立 supplicant + persistent 凭据，稳定且不需读密码。
-            let helper_result = if mta_rs_io::p2p_helper::available().await {
-                // SSID/id/PSK/bssid 复用持久化分组；PSK 与 SSID 同生命周期。
-                let stored = p2p_go::prepare_group(&ifname).await;
-                let mut result: Option<Result<p2p_go::GroupInfo>> = None;
-                for band in bands {
-                    match mta_rs_io::p2p_helper::create_group(
-                        &ifname,
-                        &stored.id,
-                        &stored.ssid,
-                        &stored.psk,
-                        *band,
-                    )
-                    .await
-                    {
-                        Ok(g) => {
-                            result = Some(Ok(g));
-                            break;
-                        }
-                        Err(e) => {
-                            if *band == 5 && bands.len() > 1 {
-                                warn!(
-                                    "[SEND-SVC] helper 5GHz 建组失败，回退 2.4GHz: {e:#}"
-                                );
-                            } else {
-                                result = Some(Err(e));
-                            }
-                        }
-                    }
-                }
-                result.unwrap_or_else(|| Err(anyhow!("helper 未尝试任何频段")))
-            } else {
-                Err(anyhow!("P2P helper 未安装或未启动，使用本地建组"))
-            };
-            match helper_result {
+    let bands = preferred_bands(job.device.flags);
+    info!(
+        "[SEND-SVC] 对端 flags={:?}，创建 GO 频段尝试顺序={:?}",
+        job.device.flags, bands
+    );
+    // 优先 root helper：独立 supplicant + persistent 凭据，稳定且不需读密码。
+    let helper_result = if mta_rs_io::p2p_helper::available().await {
+        // SSID/id/PSK/bssid 复用持久化分组；PSK 与 SSID 同生命周期。
+        let stored = p2p_go::prepare_group(&ifname).await;
+        let mut result: Option<Result<p2p_go::GroupInfo>> = None;
+        for band in bands {
+            match mta_rs_io::p2p_helper::create_group(
+                &ifname,
+                &stored.id,
+                &stored.ssid,
+                &stored.psk,
+                *band,
+            )
+            .await
+            {
                 Ok(g) => {
-                    via_helper = true;
-                    info!(
-                        "[SEND-SVC] P2P GO 由 root helper 建立: ssid={} bssid={} freq={}MHz",
-                        g.ssid, g.mac, g.freq
-                    );
-                    g
+                    result = Some(Ok(g));
+                    break;
                 }
                 Err(e) => {
-                    warn!("[SEND-SVC] helper 建组失败，回退本地路径: {e:#}");
-                    match p2p_go::start_p2p_group(&ifname, bands).await {
-                        Ok(g) => g,
-                        Err(e) => {
-                            p2p_go::stop_group(&ifname).await;
-                            if !job.ap_p2p_emulation {
-                                return Err(e).context(
-                                    "启动 Wi-Fi Direct GO 失败（P2P 控制面或网络权限不可用）。\
-                                     如需用普通 AP 发送，请先在「设置 → 发送」中开启\
-                                     「用普通 AP 冒充 Wi-Fi Direct GO」",
-                                );
-                            }
-                            warn!("[SEND-SVC] P2P GO 建网失败，按设置回退普通 AP 近似: {e:#}");
-                            mode = SendLinkMode::ApEmulation;
-                            emit(Event::Preparing {
-                                device: job.device.name.clone(),
-                                mode,
-                            });
-                            start_ap_group(&ifname).await.context("启动热点 AP 失败")?
-                        }
+                    if *band == 5 && bands.len() > 1 {
+                        warn!("[SEND-SVC] helper 5GHz 建组失败，回退 2.4GHz: {e:#}");
+                    } else {
+                        result = Some(Err(e));
                     }
                 }
             }
         }
-        SendLinkMode::ApEmulation => {
-            start_ap_group(&ifname).await.context("启动热点 AP 失败")?
+        result.unwrap_or_else(|| Err(anyhow!("helper 未尝试任何频段")))
+    } else {
+        Err(anyhow!("P2P helper 未安装或未启动，使用本地建组"))
+    };
+    let group = match helper_result {
+        Ok(g) => {
+            via_helper = true;
+            info!(
+                "[SEND-SVC] P2P GO 由 root helper 建立: ssid={} bssid={} freq={}MHz",
+                g.ssid, g.mac, g.freq
+            );
+            g
+        }
+        Err(e) => {
+            warn!("[SEND-SVC] helper 建组失败，回退本地路径: {e:#}");
+            match p2p_go::start_p2p_group(&ifname, bands).await {
+                Ok(g) => g,
+                Err(e) => {
+                    p2p_go::stop_group(&ifname).await;
+                    return Err(e).context("启动 Wi-Fi Direct GO 失败（P2P 控制面或网络权限不可用）");
+                }
+            }
         }
     };
     // P2P 组创建会动共享无线芯片，等蓝牙侧稳定后再连 BLE，
     // 否则常见 "target object was either not present or removed"。
-    if mode == SendLinkMode::P2pGo {
-        tokio::select! {
-            biased;
-            _ = wait_cancel(&job.cancel) => {
-                emit(Event::Cancelled);
-                emit(Event::Finished);
-                return Ok(());
-            }
-            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+    tokio::select! {
+        biased;
+        _ = wait_cancel(&job.cancel) => {
+            emit(Event::Cancelled);
+            emit(Event::Finished);
+            return Ok(());
         }
+        _ = tokio::time::sleep(Duration::from_secs(3)) => {}
     }
     let group_ifname = group.ifname.clone();
     control.set_group(&group_ifname, via_helper);
@@ -378,7 +341,6 @@ async fn run_inner(job: SendJob, events: Sender<Event>, control: &SendControl) -
                     ip: fwd_ip.clone(),
                     ssid: fwd_ssid.clone(),
                     psk: fwd_psk.clone(),
-                    mode,
                 }),
                 SenderEvent::RequestSent => emit(Event::RequestSent),
                 SenderEvent::Progress {
@@ -443,7 +405,6 @@ async fn run_inner(job: SendJob, events: Sender<Event>, control: &SendControl) -
             ip: group_ip.clone(),
             ssid: group_ssid.clone(),
             psk: group_psk.clone(),
-            mode,
         });
         Ok::<(), anyhow::Error>(())
     }
@@ -463,7 +424,7 @@ async fn run_inner(job: SendJob, events: Sender<Event>, control: &SendControl) -
     let mut checks: u32 = 0; // 5s 检查次数
     let mut rewrites: u32 = 0; // 已重发凭据次数（上限 1）
     let mut prev_station: usize = 0; // 上一次的 station 数，用于判定 1→0
-    let result: Result<()> = if mode == SendLinkMode::P2pGo {
+    let result: Result<()> = {
         let mut server_result: Option<Result<()>> = None;
         loop {
             tokio::select! {
@@ -540,44 +501,6 @@ async fn run_inner(job: SendJob, events: Sender<Event>, control: &SendControl) -
                 Err(e) => Err(anyhow!("发送服务异常退出: {e}")),
             },
         }
-    } else {
-        // AP 冒充模式无 P2P station 可查：等服务结束，同时等待接收端发起 /websocket。
-        let mut server_result: Option<Result<()>> = None;
-        loop {
-            tokio::select! {
-                done = &mut server => {
-                    server_result = Some(match done {
-                        Ok(Ok(())) => Ok(()),
-                        Ok(Err(e)) => Err(e),
-                        Err(e) => Err(anyhow!("发送服务异常退出: {e}")),
-                    });
-                    break;
-                }
-                peer = ws_connected_rx.changed() => {
-                    if peer.is_err() {
-                        break;
-                    }
-                    if *ws_connected_rx.borrow() {
-                        if DISCONNECT_BLE_ON_WSS_CONNECT {
-                            info!("[SEND] 接收端已发起 /websocket，准备断开 BLE 连接");
-                            control.cleanup_ble().await;
-                        } else {
-                            // [TEMP-DIAG] 保留 BLE 连接，观察魅族 17 的 WSS 握手是否恢复。
-                            info!("[SEND][TEMP-DIAG] 接收端已发起 /websocket，按诊断开关保留 BLE 连接（不断开）");
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        match server_result {
-            Some(r) => r,
-            None => match server.await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(e),
-                Err(e) => Err(anyhow!("发送服务异常退出: {e}")),
-            },
-        }
     };
     // run_session 用 try_send 投递最终事件后立刻返回；这里等转发任务
     // 把 Completed/Rejected/Failed 真正送到 UI，不能直接 abort。
@@ -641,18 +564,6 @@ fn preferred_bands(flags: Option<u8>) -> &'static [u32] {
     } else {
         &[2]
     }
-}
-
-/// 启动普通 AP 近似 P2P GO（仅在网卡不支持 P2P，或 P2P 建网失败且用户允许时）。
-async fn start_ap_group(ifname: &str) -> Result<p2p_go::GroupInfo> {
-    let mut group = p2p_go::prepare_group(ifname).await;
-    // 采集模式：不真起热点，让流程走到 BLE 写凭据后超时（与之前采集一致）。
-    let capture_mode = std::env::var("MTA_SEND_CAPTURE").as_deref() == Ok("1");
-    if !capture_mode {
-        p2p_go::activate_group(&mut group).await?;
-        tokio::time::sleep(Duration::from_secs(3)).await;
-    }
-    Ok(group)
 }
 
 /// 组 IP 上选一个空闲端口（让 OS 分配，返回实际端口）。

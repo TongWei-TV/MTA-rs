@@ -260,38 +260,6 @@ pub fn present(ui: &Rc<Ui>) {
     }
     send_group.add(&resend_credentials);
 
-    // 开关：是否允许用普通 AP 冒充 P2P GO。
-    // 仅在网卡不支持 P2P 时生效；支持 P2P 时发送面板会自动走 Wi-Fi Direct。
-    let ap_emulation = adw::SwitchRow::new();
-    ap_emulation.set_title("用普通 AP 冒充 Wi-Fi Direct GO");
-    ap_emulation.set_subtitle(
-        "仅当无线网卡不支持 Wi-Fi Direct（P2P）时使用。开启后会创建一个普通热点近似模拟 \
-         P2P GO 把凭据交给手机——这并非真实 P2P 网络，手机端可能拒绝连接或无法识别。\
-         网卡支持 P2P 时始终优先使用标准 P2P。",
-    );
-    ap_emulation.set_active(ui.config.borrow().ap_p2p_emulation);
-    {
-        let ui = ui.clone();
-        ap_emulation.connect_active_notify(move |row| {
-            let active = row.is_active();
-            if active == ui.config.borrow().ap_p2p_emulation {
-                return;
-            }
-            ui.config.borrow_mut().ap_p2p_emulation = active;
-            {
-                let cfg = ui.config.borrow();
-                if let Err(e) = crate::config::save(&cfg) {
-                    tracing::warn!("保存配置失败: {e}");
-                }
-            }
-            tracing::info!(
-                "[SETTINGS] 普通 AP 冒充 P2P GO = {}",
-                if active { "开启" } else { "关闭" }
-            );
-        });
-    }
-    send_group.add(&ap_emulation);
-
     page.add(&send_group);
 
     // ---- 状态 ----

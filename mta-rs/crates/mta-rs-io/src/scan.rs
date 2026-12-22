@@ -277,6 +277,8 @@ async fn inspect_device(
 /// 发送阶段停止读取但扫描继续，发送结束后再 stop。
 pub struct ScanController {
     rx: async_channel::Receiver<Vec<FoundDevice>>,
+    /// 扫描运行期致命错误（如蓝牙关闭导致 discovery 流中止）。
+    err_rx: async_channel::Receiver<String>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     reset: std::sync::Arc<std::sync::atomic::AtomicBool>,
     quiet: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -307,6 +309,11 @@ impl ScanController {
             latest = Some(v);
         }
         latest
+    }
+
+    /// 取扫描运行期致命错误（只取一次）；None = 扫描正常。
+    pub fn try_take_error(&self) -> Option<String> {
+        self.err_rx.try_recv().ok()
     }
 
     /// 请求停止扫描（扫描线程在下一轮循环退出，BlueZ discovery 随之停止）。
@@ -357,7 +364,7 @@ pub fn spawn_scan_continuous(own_name: String) -> ScanController {
                     return;
                 }
             };
-            if let Err(e) = rt.block_on(scan_devices_continuous(tx.clone(), own_name, stop_thread, reset_thread, quiet_thread)) {
+            if let Err(e) = rt.block_on(scan_devices_continuous(tx.clone(), err_tx.clone(), own_name, stop_thread, reset_thread, quiet_thread)) {
                 let _ = err_tx.try_send(format!("{e:#}"));
             }
         })
@@ -367,7 +374,7 @@ pub fn spawn_scan_continuous(own_name: String) -> ScanController {
     if let Ok(msg) = err_rx.try_recv() {
         warn!("[SCAN] 常驻扫描启动失败: {msg}");
     }
-    ScanController { rx, stop, reset, quiet }
+    ScanController { rx, err_rx, stop, reset, quiet }
 }
 
 /// 扫描过程的消息：设备列表更新或致命错误。
@@ -539,6 +546,7 @@ async fn scan_devices(
 /// 由外部 stop 信号终止。设备列表每 1 秒推送一次（限流在 emit 内）。
 async fn scan_devices_continuous(
     tx: async_channel::Sender<Vec<FoundDevice>>,
+    err_tx: async_channel::Sender<String>,
     own_name: String,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     reset: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -593,16 +601,27 @@ async fn scan_devices_continuous(
             info!("[SCAN] 已清空设备列表，按新的发现顺序重新计数");
         }
         tokio::select! {
-            Some(evt) = events.next() => {
-                if let AdapterEvent::DeviceAdded(addr) = evt {
-                    if let Some(d) = inspect_device(&adapter, addr, &own_name, &mut logged_sd, &quiet).await {
-                        let mut changed = false;
-                        if let Some(existing) = devices.iter_mut().find(|x| x.name == d.name) {
-                            if *existing != d { *existing = d; changed = true; }
-                        } else {
-                            devices.push(d); changed = true;
+            // 用 match 包一层，显式处理 events 流结束（蓝牙关闭导致 discovery 终止）：
+            // 若非 stop 请求，上报异常并退出，避免前端拿到永远不变的旧列表却无提示。
+            maybe_evt = events.next() => {
+                match maybe_evt {
+                    Some(AdapterEvent::DeviceAdded(addr)) => {
+                        if let Some(d) = inspect_device(&adapter, addr, &own_name, &mut logged_sd, &quiet).await {
+                            let mut changed = false;
+                            if let Some(existing) = devices.iter_mut().find(|x| x.name == d.name) {
+                                if *existing != d { *existing = d; changed = true; }
+                            } else {
+                                devices.push(d); changed = true;
+                            }
+                            if changed { emit_continuous(&mut last_emit, &devices, &tx); }
                         }
-                        if changed { emit_continuous(&mut last_emit, &devices, &tx); }
+                    }
+                    Some(_) => {}
+                    None => {
+                        if !stop.load(Ordering::SeqCst) {
+                            let _ = err_tx.try_send("蓝牙扫描已中止（可能蓝牙被关闭或设备断开），点击「刷新」重新开始扫描".into());
+                        }
+                        break;
                     }
                 }
             }
