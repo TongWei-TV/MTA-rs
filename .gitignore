@@ -64,3 +64,5 @@ dsh-plugin-rtw88-p2p/
 # ---- 本地协作/待办记录（非项目成果，不入库）----
 /TODO.md
 /AGENTS.md
+# 本地参考表格（非项目成果，不入库）
+/SIG.xlsx
