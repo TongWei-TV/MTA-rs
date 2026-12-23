@@ -100,7 +100,7 @@ GTK 前端无常驻窗口，由通知 + 托盘驱动：`mta-rs-gtk`。
 
 协议研究与设计对照参考了以下开源项目（未复制其源码；各自的版权与许可归原作者所有）：
 
-- [est/mtapy](https://github.com/est/mtapy) — Python MTA 协议实现，GPL-3.0
+- [est/mtapy](https://github.com/est/mtapy) — Python MTA 协议实现，GPL-3.0；项目初始阶段用它抓取通信数据并归纳协议规律
 - [kmod-midori/CatShare](https://github.com/kmod-midori/CatShare) — Android 互传联盟实现，MIT（Copyright 2025 Midori Kochiya）
 - [shih945/NekoShare](https://gitcode.com/shih945/NekoShare) — 鸿蒙 LocalSend 客户端，Apache-2.0
 
