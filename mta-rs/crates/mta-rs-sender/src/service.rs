@@ -511,9 +511,20 @@ async fn run_inner(job: SendJob, events: Sender<Event>, control: &SendControl) -
     result
 }
 
+/// 按候选顺序找 `iw`（优先 PATH，再补 Debian/usrmerge 的 sbin 路径）。
+fn find_iw() -> Option<String> {
+    for p in ["iw", "/usr/sbin/iw", "/sbin/iw"] {
+        if std::path::Path::new(p).is_file() {
+            return Some(p.to_string());
+        }
+    }
+    None
+}
+
 /// GO 侧当前关联设备数（`iw dev <p2p-iface> station dump` 里的 Station 条数）。
 async fn go_station_count() -> usize {
-    let devs = match tokio::process::Command::new("/usr/sbin/iw")
+    let Some(iw) = find_iw() else { return 0 };
+    let devs = match tokio::process::Command::new(&iw)
         .arg("dev")
         .output()
         .await
@@ -531,7 +542,7 @@ async fn go_station_count() -> usize {
         .collect();
     let mut count = 0usize;
     for ifname in ifaces {
-        if let Ok(o) = tokio::process::Command::new("/usr/sbin/iw")
+        if let Ok(o) = tokio::process::Command::new(&iw)
             .args(["dev", &ifname, "station", "dump"])
             .output()
             .await

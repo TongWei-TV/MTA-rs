@@ -237,8 +237,8 @@ pub fn present(ui: &Rc<Ui>) {
     let resend_credentials = adw::SwitchRow::new();
     resend_credentials.set_title("自动重发凭据");
     resend_credentials.set_subtitle(
-        "写入 P2pInfo 后每 5 秒检查接收端是否接入 GO；未接入则自动重写凭据，最多 12 次。\
-         关闭后不再重发，连续 12 次未接入仍会判定接收端超时。",
+        "写入 P2pInfo 后每 5 秒检查接收端是否接入 GO；接入后掉线（1→0）时自动改用 p2p_dev_addr 下发一次备用凭据。\
+         当前后端实现不再按本开关分支（配置项仅保留待后续恢复周期重发）。",
     );
     resend_credentials.set_active(ui.config.borrow().auto_resend_credentials);
     {

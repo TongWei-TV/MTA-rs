@@ -55,9 +55,27 @@ impl BtHelper {
     }
 }
 
-/// 用 polkit 校验调用方；失败信息原样回传 GUI。
+/// 按候选顺序找外部可执行文件：优先 PATH，再补 Debian/usrmerge 的 /usr/bin、/usr/sbin、/sbin。
+fn find_bin(name: &str) -> Option<String> {
+    for p in [
+        name,
+        &format!("/usr/bin/{name}"),
+        &format!("/usr/sbin/{name}"),
+        &format!("/sbin/{name}"),
+    ] {
+        if std::path::Path::new(p).is_file() {
+            return Some(p.to_string());
+        }
+    }
+    None
+}
+
+fn require_bin(name: &str) -> Result<String> {
+    find_bin(name).ok_or_else(|| anyhow::anyhow!("未找到外部命令 {name}"))
+}
+
 fn authorize(sender: &str) -> Result<()> {
-    let out = Command::new("/usr/bin/pkcheck")
+    let out = Command::new(require_bin("pkcheck")?)
         .args(["--action-id", POLKIT_ACTION, "-u", "--system-bus-name", sender])
         .stdin(std::process::Stdio::null())
         .output()
@@ -112,7 +130,7 @@ async fn reset_inner() -> Result<String> {
         }
     };
 
-    let adapter = adapter_path().unwrap_or_else(|| "/org/bluez/hci0".into());
+    let adapter = adapter_path().unwrap_or_else(|| "".into());
 
     // 1. 只注销 MTA 自己的 GATT application。
     let gatt = zbus::Proxy::new(&conn, BLUEZ, adapter.as_str(), GATT_MANAGER_IFACE).await;
@@ -176,7 +194,7 @@ async fn advertising_instances(conn: &zbus::Connection) -> Option<u8> {
 }
 
 fn try_restart_bluetooth() -> Result<()> {
-    let out = Command::new("/usr/bin/systemctl")
+    let out = Command::new(require_bin("systemctl")?)
         .args(["try-restart", "bluetooth"])
         .stdin(std::process::Stdio::null())
         .output()

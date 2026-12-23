@@ -48,7 +48,7 @@ echo "GTK 前端已安装：$BIN"
 echo "运行时资源：$DATA_DIR（brands.json / 品牌图标 / 托盘图标，可自定义覆盖）"
 echo "应用菜单：MTA 互传（GTK 前端为独立二进制 $BIN，不含 CLI 子命令）"
 
-# 两个 root helper 必须装到系统目录（systemd system unit / 系统 D-Bus / polkit），
+# 两个 root helper 必须装到系统目录（systemd system unit / 系统 D-Bus；蓝牙复位另需 polkit），
 # GTK 的蓝牙复位与真 P2P GO 发送依赖它们。为让本脚本自包含、
 # 与 install-user.sh 无先后依赖，这里直接构建并安装。
 echo ">> 构建 + 安装蓝牙复位 helper（root，需 sudo）"

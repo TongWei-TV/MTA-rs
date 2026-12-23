@@ -42,6 +42,12 @@ pub enum SessionEvent {
         task_id: String,
         reason: String,
     },
+    /// 尚未进入 WSS 会话就失败（如连接发送端热点失败），此时还没弹出「收到文件」接收提醒。
+    /// 仅用于日志/托盘状态，不弹「接收失败」结果通知。
+    PreSessionFailed {
+        task_id: String,
+        reason: String,
+    },
     /// 用户拒绝接收。
     Rejected { task_id: String },
     /// 文件未收齐（type=2）：接收端发出前/发送端收到后的增强通知。

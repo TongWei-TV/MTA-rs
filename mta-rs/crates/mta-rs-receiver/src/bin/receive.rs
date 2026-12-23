@@ -87,7 +87,7 @@ fn main() -> Result<()> {
                 match instances {
                     Some(1) => tracing::info!("[BLE] 心跳：广播实例 1，等待发送端…"),
                     Some(n) if n > 1 => tracing::warn!(
-                        "[BLE] 广播实例 {n}（有多余/泄漏实例）。若发送端搜不到，执行 sudo systemctl restart bluetooth"
+                        "[BLE] 广播实例 {n}（有多余/泄漏实例）。若发送端搜不到，执行 systemctl try-restart bluetooth"
                     ),
                     Some(_) => tracing::warn!("[BLE] ⚠ 广播实例为 0，发送端搜不到；重启本程序"),
                     None => tracing::warn!("[BLE] 读不到 ActiveInstances"),
@@ -134,7 +134,8 @@ fn main() -> Result<()> {
                 }
                 last_decile = 0;
             }
-            Ok(Event::Session(SessionEvent::Failed { reason, .. })) => {
+            Ok(Event::Session(SessionEvent::Failed { reason, .. }))
+            | Ok(Event::Session(SessionEvent::PreSessionFailed { reason, .. })) => {
                 println!("\n[ERR] {reason}");
             }
             Ok(Event::Session(SessionEvent::Rejected { task_id })) => {
@@ -172,7 +173,7 @@ fn main() -> Result<()> {
                 eprintln!("\n[FATAL] {message}");
                 eprintln!(
                     "提示：若广播起不来，先在系统设置里关闭再打开蓝牙；\
-                     仍失败再 sudo systemctl restart bluetooth"
+                     仍失败再 systemctl try-restart bluetooth"
                 );
             }
             Ok(Event::Stopped) => break,

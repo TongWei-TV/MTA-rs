@@ -337,7 +337,7 @@ pub async fn register_gatt(
         ),
         Err(e) => {
             return Err(anyhow::anyhow!(
-                "RegisterApplication 失败: {e}（先 sudo systemctl restart bluetooth 再试）"
+                "RegisterApplication 失败: {e}（先尝试 systemctl try-restart bluetooth 再试）"
             ))
         }
     }

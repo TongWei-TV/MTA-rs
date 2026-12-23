@@ -1,0 +1,30 @@
+Source: mta-rs
+Section: net
+Priority: optional
+Maintainer: MTA-Linux <mta-rs@local>
+Build-Depends: debhelper-compat (= 13)
+
+Package: mta-rs-common
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends},
+ bluez, dbus, polkitd, systemd, wpasupplicant,
+ dnsmasq-base, iw, iproute2, network-manager, procps,
+ libcap2-bin, unzip, xdg-utils
+Description: MTA 互传 — 共用运行时资源与 root 特权 helper
+ 包含 brands.json / 品牌与托盘图标，以及蓝牙复位、Wi-Fi Direct P2P GO
+ 两个 root 特权 D-Bus helper（systemd unit / D-Bus 策略；蓝牙复位另用 polkit 授权）。
+ 由 mta-rs-cli 与 mta-rs-gtk 依赖，单独安装不提供前端。
+
+Package: mta-rs-cli
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends}, mta-rs-common
+Description: MTA 互传 — 命令行前端
+ 通过互传联盟协议与 Android 手机互传文件：BLE 发现与广播、Wi-Fi Direct GO
+ 建组、WSS/HTTPS 传输。提供 mta-rs 命令行程序（接收/发送/配置/蓝牙复位）。
+
+Package: mta-rs-gtk
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends}, mta-rs-common
+Description: MTA 互传 — GTK4 桌面前端
+ 通过互传联盟协议与 Android 手机互传文件：BLE 发现与广播、Wi-Fi Direct GO
+ 建组、WSS/HTTPS 传输。提供 mta-rs-gtk 桌面程序、通知、托盘与发送面板。

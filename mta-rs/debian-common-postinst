@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+
+# D-Bus 系统策略中的 @APP_USER@ 替换为实际安装用户（sudo 安装时取 SUDO_USER）。
+# 只有该用户可调用 root P2P helper；其余本地用户由 dbus-daemon 直接拒绝。
+APP_USER="${SUDO_USER:-$(id -un)}"
+POLICY="/usr/share/dbus-1/system.d/io.github.mta_rs.P2PHelper.conf"
+if [ -f "$POLICY" ] && grep -q '@APP_USER@' "$POLICY"; then
+    sed -i "s|@APP_USER@|$APP_USER|g" "$POLICY"
+    chmod 644 "$POLICY"
+fi
+# P2P helper 已改用 D-Bus 系统策略授权，不再使用 polkit action。
+rm -f /usr/share/polkit-1/actions/io.github.mta_rs.p2p_group.policy
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+    systemctl enable mta-rs-p2p-helper.service mta-rs-bt-helper.service || true
+    systemctl restart mta-rs-p2p-helper.service mta-rs-bt-helper.service || true
+fi
+
+exit 0

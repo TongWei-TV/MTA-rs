@@ -29,9 +29,15 @@ pub fn data_dir() -> PathBuf {
         candidates.push(PathBuf::from(home).join(".local/share/mta-rs"));
     }
     candidates.push(PathBuf::from("/usr/share/mta-rs"));
-    // 开发态兜底：源码树里的 resources/（只在二进制里存路径字符串，不存文件内容），
-    // 让未安装的构建产物从仓库直接运行时也能找到资源。
-    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources"));
+    // 开发态兜底：相对当前可执行文件定位源码树 resources/（不把构建机绝对路径编进二进制），
+    // 让未安装的构建产物（mta-rs/target/<profile>/mta-rs）从仓库直接运行时也能找到资源。
+    // 候选同时覆盖 mta-rs/ 与工作区根目录下自带 resources/ 的布局。
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("../../../mta-rs/resources"));
+            candidates.push(dir.join("../../resources"));
+        }
+    }
 
     for dir in &candidates {
         if dir.is_dir() {

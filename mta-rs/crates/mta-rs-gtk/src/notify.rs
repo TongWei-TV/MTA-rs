@@ -304,7 +304,7 @@ pub fn bluetooth_reset_failed(app: &adw::Application, reason: &str) {
     if body.chars().count() > 300 {
         body = body.chars().take(300).collect::<String>() + "…";
     }
-    body.push_str("\n可先检查蓝牙开关，或手动执行：sudo systemctl try-restart bluetooth");
+    body.push_str("\n可先检查蓝牙开关，或在终端执行：systemctl try-restart bluetooth");
     n.set_body(Some(&body));
     n.set_priority(gio::NotificationPriority::High);
     n.set_icon(&themed("dialog-warning-symbolic"));
@@ -317,7 +317,7 @@ pub fn unblock_failed(app: &adw::Application, reason: &str) {
     if body.chars().count() > 300 {
         body = body.chars().take(300).collect::<String>() + "…";
     }
-    body.push_str("\n可手动：sudo rfkill unblock bluetooth");
+    body.push_str("\n可在终端执行：rfkill unblock bluetooth");
     n.set_body(Some(&body));
     n.set_priority(gio::NotificationPriority::High);
     n.set_icon(&themed("dialog-warning-symbolic"));

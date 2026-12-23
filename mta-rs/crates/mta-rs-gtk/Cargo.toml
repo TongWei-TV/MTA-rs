@@ -27,6 +27,7 @@ ksni = "0.3"
 tokio.workspace = true
 async-channel.workspace = true
 anyhow.workspace = true
+libc = "0.2.191"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 serde.workspace = true

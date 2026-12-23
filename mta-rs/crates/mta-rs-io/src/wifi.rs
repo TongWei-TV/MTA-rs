@@ -1,52 +1,12 @@
-//! 连接手机 P2P 热点（DIRECT-*），GO 地址固定 192.168.49.1。
+//! 连接手机 P2P 热点（DIRECT-*），GO 地址由 DHCP 网关推导。
 //!
 //! 复用 Python 原型踩过的坑：
-//! - 手机刚建热点时 NetworkManager 扫不到 → 先 rescan、等 3s、失败重试 8 次
 //! - `nmcli dev wifi connect` 对 DIRECT-* 可能报 key-mgmt 缺失 → 手动 add/modify/up
 
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 use tracing::{info, warn};
-
-/// 从 `nmcli -t -f BSSID,SSID` 输出里按 BSSID 找真实 SSID。
-///
-/// 手机写在 P2pInfo 里的 `ssid` 可能和热点实际广播的 SSID 不一致
-/// （真机实测：P2pInfo 是 `DIRECT-hY-童炜的魅族 21`，实际是
-/// `DIRECT-5p-MEIZU 21`），但 BSSID 一定一致，所以按 BSSID 匹配。
-fn ssid_for_bssid(text: &str, mac: &str) -> Option<String> {
-    let want = mac.replace(':', "").to_ascii_uppercase();
-    for line in text.lines() {
-        let Some((sep, _)) = line
-            .char_indices()
-            .find(|(i, c)| *c == ':' && (*i == 0 || !line[..*i].ends_with('\\')))
-        else {
-            continue;
-        };
-        let bssid = line[..sep].replace("\\:", "");
-        if bssid.replace(':', "").to_ascii_uppercase() != want {
-            continue;
-        }
-        let ssid = line[sep + 1..].to_string();
-        if !ssid.is_empty() {
-            return Some(ssid);
-        }
-    }
-    None
-}
-
-async fn scan_ssids() -> String {
-    match run(
-        "nmcli",
-        &["-t", "-f", "BSSID,SSID", "dev", "wifi", "list", "--rescan", "yes"],
-        Duration::from_secs(30),
-    )
-    .await
-    {
-        Ok(out) => String::from_utf8_lossy(&out.stdout).to_string(),
-        Err(_) => String::new(),
-    }
-}
 
 async fn run(cmd: &str, args: &[&str], timeout: Duration) -> std::io::Result<std::process::Output> {
     let mut command = Command::new(cmd);
@@ -84,8 +44,8 @@ fn short_err(out: &std::process::Output) -> String {
 /// 关键点（真机校准）：
 /// - `nmcli dev wifi connect "<ssid>"` 会报“未发现 SSID 的网络”，
 ///   但预先建好连接配置再 `connection up` 可以连上；
-/// - 手机热点存活时间有限，所以第一轮不扫描，直接用 P2pInfo 的
-///   SSID/BSSID 建配置激活，失败后再按 BSSID 扫描纠正 SSID；
+/// - 热点存活时间有限，先用 P2pInfo 的 SSID/PSK 直连，
+///   失败后隔 2s 按同一 SSID 再试 1 轮（不按 BSSID 纠正 SSID）；
 /// - 配置加 `802-11-wireless.hidden yes`，让 NM 发定向 probe，激活更快。
 pub async fn connect_p2p(ssid: &str, psk: &str, mac: &str) -> Option<String> {
     let t0 = std::time::Instant::now();
@@ -97,25 +57,18 @@ pub async fn connect_p2p(ssid: &str, psk: &str, mac: &str) -> Option<String> {
         info!("[WIFI] 无线接口: {dev}");
     }
 
-    // 第一轮：直接用 P2pInfo 的 SSID，不扫描（省 3~5 秒）
+    // 先用 P2pInfo 的 SSID 直连（不扫描）
     if let Some(ip) = profile_up(ifname.as_deref(), ssid, psk, mac).await {
         info!("[WIFI] 直连成功，耗时 {:.1}s", t0.elapsed().as_secs_f32());
         return Some(ip);
     }
 
-    // 后续：按 BSSID 从扫描结果里纠正 SSID 再试
-    for attempt in 1..=5 {
-        let list = scan_ssids().await;
-        let target = ssid_for_bssid(&list, mac).unwrap_or_else(|| ssid.to_string());
-        info!(
-            "[WIFI] 重试 {attempt}/5：SSID = {target}（扫到 {} 个网络）",
-            list.lines().count()
-        );
-        if let Some(ip) = profile_up(ifname.as_deref(), &target, psk, mac).await {
-            info!("[WIFI] 连接成功，耗时 {:.1}s", t0.elapsed().as_secs_f32());
-            return Some(ip);
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+    // 只补 1 轮同 SSID 重试，不按 BSSID 改 SSID
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    info!("[WIFI] 重试 1/1：SSID = {ssid}");
+    if let Some(ip) = profile_up(ifname.as_deref(), ssid, psk, mac).await {
+        info!("[WIFI] 连接成功，耗时 {:.1}s", t0.elapsed().as_secs_f32());
+        return Some(ip);
     }
 
     warn!(
@@ -375,8 +328,6 @@ pub async fn disconnect_p2p() {
 
 #[cfg(test)]
 mod tests {
-    use super::ssid_for_bssid;
-
     #[test]
     fn derives_go_host_from_dhcp_lease() {
         assert_eq!(super::go_host("192.168.164.131"), "192.168.164.1");
@@ -387,19 +338,5 @@ mod tests {
     fn parses_ipv4_from_ip_output() {
         let text = "3: wlp2s0    inet 192.168.164.131/24 brd 192.168.164.255 scope global dynamic\n";
         assert_eq!(super::parse_ipv4(text).as_deref(), Some("192.168.164.131"));
-    }
-
-    #[test]
-    fn parses_terse_bssid_line() {
-        let text = concat!(
-            "16\\:52\\:34\\:74\\:FB\\:23:DIRECT-5p-MEIZU 21\n",
-            "AA\\:BB\\:CC\\:DD\\:EE\\:FF:other\n"
-        );
-        assert_eq!(
-            ssid_for_bssid(text, "16:52:34:74:fb:23").as_deref(),
-            Some("DIRECT-5p-MEIZU 21")
-        );
-        assert_eq!(ssid_for_bssid(text, "AA:BB:CC:DD:EE:FF").as_deref(), Some("other"));
-        assert_eq!(ssid_for_bssid(text, "00:00:00:00:00:00"), None);
     }
 }

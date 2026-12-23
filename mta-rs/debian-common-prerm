@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+
+if [ -d /run/systemd/system ]; then
+    systemctl stop mta-rs-p2p-helper.service mta-rs-bt-helper.service || true
+    systemctl disable mta-rs-p2p-helper.service mta-rs-bt-helper.service || true
+    systemctl daemon-reload || true
+fi
+
+exit 0

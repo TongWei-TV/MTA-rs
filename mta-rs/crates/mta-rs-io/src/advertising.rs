@@ -28,7 +28,7 @@
 //! `ScanResponseServiceData` 需要 BlueZ 开启实验特性：
 //! ```bash
 //! # /etc/bluetooth/main.conf -> [General] Experimental = true
-//! sudo systemctl restart bluetooth
+//! systemctl try-restart bluetooth
 //! ```
 
 use anyhow::{anyhow, Context, Result};
@@ -348,7 +348,7 @@ pub async fn register_advertisement(
             let msg = e.to_string();
             let hint = if msg.contains("NoReply") {
                 "（bluetoothd 刚被上个广播请求搞挂、正在重启。等 3~5 秒重试，\
-                 或 sudo systemctl restart bluetooth 后立刻重试）"
+                  或 systemctl try-restart bluetooth 后立刻重试）"
             } else if msg.contains("ShuttingDown") || msg.contains("shutting down") {
                 "（系统正在关机/重启，无需处理）"
             } else if msg.contains("Maximum advertisements") {
@@ -357,7 +357,7 @@ pub async fn register_advertisement(
             } else if msg.contains("Failed") {
                 "（先在系统设置里关闭蓝牙再打开，程序会自动重试；\
                  仍失败可点通知里的「重置蓝牙」按钮，\
-                 或手动执行 sudo systemctl restart bluetooth）"
+                 或手动执行 systemctl try-restart bluetooth）"
             } else {
                 ""
             };

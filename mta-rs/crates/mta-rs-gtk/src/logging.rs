@@ -1,7 +1,8 @@
 //! 后台日志初始化：本地时区时间戳 + 可运行时切换的级别过滤。
 //!
-//! - 时间戳固定 +08:00（Asia/Shanghai 无 DST，用户所在时区），不再用 UTC `Z`。
-//! - 没有 `SystemTime` 的 6 位小数噪声，格式 `YYYY-MM-DD HH:MM:SS.fff +08:00`。
+//! - 时间戳取系统本地时区（`/etc/localtime` 的 TZ 环境变量优先），格式
+//!   `YYYY-MM-DD HH:MM:SS.fff +HH:MM` / `Z`；不硬编码任何固定时区偏移。
+//! - 没有 `SystemTime` 的 6 位小数噪声。
 //! - 级别过滤通过 `tracing_subscriber::reload::Layer` 包住 `EnvFilter`，
 //!   设置窗口里切换日志级别时无需重启应用即可生效。
 //! - 默认级别取 `Config.log_level`（配置持久化），`RUST_LOG` 环境变量优先。
@@ -17,8 +18,8 @@ use tracing_subscriber::{reload, EnvFilter, Registry};
 
 use crate::config::LogLevel;
 
-/// `+08:00`：中国大陆标准时（Asia/Shanghai 自 1991 年起无 DST）。
-/// 格式固定 `YYYY-MM-DD HH:MM:SS.mmm +08:00`（毫秒精度）。
+/// 本地时区时间戳（无额外依赖，调用 libc 的 `localtime_r` / `strftime`）。
+/// `TZ` 环境变量优先，否则取 `/etc/localtime`，从而自动遵循系统时区与 DST。
 struct LocalTime;
 
 impl FormatTime for LocalTime {
@@ -26,37 +27,29 @@ impl FormatTime for LocalTime {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        // SystemTime 是 UTC 秒；Asia/Shanghai 固定 UTC+8，先加 8 小时得到本地墙上时间。
-        let local_secs = now.as_secs() as i64 + 8 * 3600;
-        // days 自 1970-01-01 起算。
-        let days = local_secs.div_euclid(86_400);
-        let secs_of_day = local_secs.rem_euclid(86_400);
-        let (year, month, day) = civil_from_days(days);
-        let hour = secs_of_day / 3600;
-        let min = (secs_of_day % 3600) / 60;
-        let sec = secs_of_day % 60;
-        let millis = now.subsec_millis();
+        let secs = now.as_secs() as i64;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+            return write!(w, "{}Z", secs);
+        }
+        // tm_gmtoff 是 glibc/musl 提供的秒级 UTC 偏移；缺失时按 UTC 处理。
+        let offset = tm.tm_gmtoff;
+        let sign = if offset < 0 { '-' } else { '+' };
+        let off = offset.abs();
+        let off_h = off / 3600;
+        let off_m = (off % 3600) / 60;
         write!(
             w,
-            "{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}.{millis:03} +08:00"
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} {sign}{off_h:02}:{off_m:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+            now.subsec_millis(),
         )
     }
-}
-
-/// Howard Hinnant 的 `civil_from_days` 算法：天数 → (年, 月, 日)，纯 std 无依赖。
-/// `z` = 自 1970-01-01 起的天数。
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let mut y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-    let m = mp + if mp < 10 { 3 } else { -9 }; // [1, 12]
-    y += if m <= 2 { 1 } else { 0 };
-    (y, m, d)
 }
 
 /// 持有的句柄可在设置窗口里调用 [`set_level`] 切换级别。

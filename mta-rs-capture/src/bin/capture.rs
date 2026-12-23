@@ -106,7 +106,8 @@ async fn main() -> Result<()> {
                     println!("[CAP][SAVED]   {}", f.display());
                 }
             }
-            Ok(Event::Session(SessionEvent::Failed { reason, .. })) => {
+            Ok(Event::Session(SessionEvent::Failed { reason, .. }))
+            | Ok(Event::Session(SessionEvent::PreSessionFailed { reason, .. })) => {
                 println!("[CAP][FAILED] {reason}");
             }
             Ok(Event::Session(SessionEvent::Rejected { task_id })) => {

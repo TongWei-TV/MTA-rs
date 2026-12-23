@@ -7,12 +7,13 @@ Wants=network.target
 Type=dbus
 BusName=io.github.mta_rs.P2PHelper
 ExecStart=@BIN@ --helper
-ExecStop=@BIN@ --destroy
+ExecStop=@BIN@ --internal-destroy
 ExecStopPost=/bin/true
 Restart=on-failure
 RestartSec=2
-# 权限：只给最小能力集合；需要停/启 wpa_supplicant systemd 服务，
-# 因此用 root 运行。生产 .deb 建议配合 polkit 限制调用方。
+RuntimeDirectory=mta-rs-p2p-helper
+RuntimeDirectoryMode=0700
+# root 运行：需要配置网络接口/独立 wpa_supplicant；调用方由 D-Bus 系统策略限定到安装用户。
 User=root
 Group=root
 NoNewPrivileges=no

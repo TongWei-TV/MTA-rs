@@ -780,7 +780,7 @@ impl Ui {
                     "等待蓝牙开启"
                 };
                 let detail = if blocked {
-                    "GNOME 快捷设置里把蓝牙关再开，或 sudo rfkill unblock bluetooth".into()
+                    "GNOME 快捷设置里把蓝牙关再开，或在终端执行：rfkill unblock bluetooth".into()
                 } else {
                     "打开蓝牙后会自动开始广播".into()
                 };
@@ -810,7 +810,7 @@ impl Ui {
                         "等待蓝牙开启"
                     };
                     let detail = if blocked {
-                        "GNOME 快捷设置里把蓝牙关再开，或 sudo rfkill unblock bluetooth".into()
+                        "GNOME 快捷设置里把蓝牙关再开，或在终端执行：rfkill unblock bluetooth".into()
                     } else {
                         "打开蓝牙后会自动开始广播".into()
                     };
@@ -843,7 +843,7 @@ impl Ui {
                     Some(n) if n > 1 => {
                         self.push_service(
                             &format!("广播实例 {n}（泄漏）"),
-                            "若手机搜不到，sudo systemctl restart bluetooth".into(),
+                            "若手机搜不到，可点通知里的「重置蓝牙」按钮（需管理员授权），或执行 systemctl try-restart bluetooth".into(),
                             true,
                         );
                     }
@@ -1010,6 +1010,15 @@ impl Ui {
                     headline: "接收失败".into(),
                     detail: reason,
                     attention: true,
+                });
+            }
+            // 连热点阶段失败时用户还没收到「收到文件」提醒，不弹「接收失败」横幅；
+            // 只更新托盘状态，日志里已有 [WIFI] connection up 失败原因。
+            SessionEvent::PreSessionFailed { reason, .. } => {
+                self.push_tray(TrayState {
+                    headline: "等待手机发送".into(),
+                    detail: reason,
+                    attention: false,
                 });
             }
             SessionEvent::Rejected { task_id } => {

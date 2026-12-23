@@ -9,6 +9,11 @@
 //! 凭据由 GUI 从 p2p_group.json 传入并复用，GO 的 SSID/PSK 就是传入值，
 //! 不再需要读随机密码。
 //!
+//! 调用方授权由系统 D-Bus 策略完成：仅允许指定用户（安装时生成的
+//! `/etc/dbus-1/system.d/io.github.mta_rs.P2PHelper.conf` 的 `<policy user="...">`）
+//! 发送本服务消息，其余用户由 dbus-daemon 直接拒绝；因此 helper 内不再调用 polkit，
+//! 发送方发文件时无需每次输入管理员密码。
+//!
 //! D-Bus：
 //!   name=io.github.mta_rs.P2PHelper
 //!   path=/io/github/mta_rs/P2PHelper
@@ -28,9 +33,33 @@ use zbus::interface;
 
 const DBUS_NAME: &str = "io.github.mta_rs.P2PHelper";
 const DBUS_PATH: &str = "/io/github/mta_rs/P2PHelper";
-const CONF_PATH: &str = "/tmp/mta-rs-wpa.conf";
-const WPA_LOG: &str = "/tmp/mta-rs-wpa.log";
+/// systemd `RuntimeDirectory=mta-rs-p2p-helper` 提供（root 可写，服务停止自动清理）。
+/// 运行态文件避免放在全局 /tmp，防止普通用户预创建/符号链接攻击。
+const RUNTIME_DIR: &str = "/run/mta-rs-p2p-helper";
+const CONF_PATH: &str = "/run/mta-rs-p2p-helper/wpa.conf";
+const WPA_LOG: &str = "/run/mta-rs-p2p-helper/wpa.log";
+const WPA_ERR: &str = "/run/mta-rs-p2p-helper/wpa.err";
+const DNSMASQ_ERR: &str = "/run/mta-rs-p2p-helper/dnsmasq.err";
 const GO_IP: &str = "192.168.49.1";
+
+/// 按候选顺序找外部可执行文件：优先 PATH，再补 Debian/usrmerge 的 /usr/sbin、/sbin。
+fn find_bin(name: &str) -> Option<String> {
+    for p in [
+        name,
+        &format!("/usr/sbin/{name}"),
+        &format!("/sbin/{name}"),
+        &format!("/usr/bin/{name}"),
+    ] {
+        if std::path::Path::new(p).is_file() {
+            return Some(p.to_string());
+        }
+    }
+    None
+}
+
+fn require_bin(name: &str) -> Result<String> {
+    find_bin(name).ok_or_else(|| anyhow!("未找到外部命令 {name}"))
+}
 
 /// helper 持有的会话状态。
 #[derive(Default)]
@@ -73,8 +102,8 @@ impl P2pHelper {
             .map_err(|e| zbus::fdo::Error::Failed(format!("{e:#}")))
     }
 
-    async fn active(&self) -> bool {
-        self.state.lock().unwrap().supplicant_pid.is_some()
+    async fn active(&self) -> zbus::fdo::Result<bool> {
+        Ok(self.state.lock().unwrap().supplicant_pid.is_some())
     }
 }
 
@@ -133,6 +162,7 @@ impl P2pHelper {
         // 不碰 systemctl：managed no 已让 NM 停掉该设备的 -u 实例并删除 socket。
 
         // 2. 写临时配置并起独立 supplicant
+        std::fs::create_dir_all(RUNTIME_DIR).context("创建运行态目录失败")?;
         let conf = format!(
             "ctrl_interface=DIR=/run/wpa_supplicant GROUP=netdev\n\
              update_config=1\n\
@@ -142,14 +172,11 @@ impl P2pHelper {
         std::fs::write(CONF_PATH, conf).context("写临时 wpa 配置失败")?;
         // 用 spawn 而非 -B：能拿到 PID，并检查进程是否立刻退出（失败原因可能在 stdout）。
         // stderr 写日志文件，失败时能拿到真实原因。
-        let _ = std::fs::write(
-            "/tmp/mta-rs-wpa.err",
-            b"",
-        );
+        let _ = std::fs::write(WPA_ERR, b"");
         let err_file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open("/tmp/mta-rs-wpa.err")
+            .open(WPA_ERR)
             .ok();
         // 等 NM 停掉 -u 实例、删掉旧 socket，否则独立实例起不来。
         for _ in 0..40 {
@@ -159,7 +186,7 @@ impl P2pHelper {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        let mut cmd = std::process::Command::new("/usr/sbin/wpa_supplicant");
+        let mut cmd = std::process::Command::new(require_bin("wpa_supplicant")?);
         // -f：把 wpa_supplicant 自己的事件日志（含 AP-STA-CONNECTED /
         // 4-way handshake 失败 / deauth 原因）落到文件，排查"接收端没连上热点"用。
         let _ = std::fs::write(WPA_LOG, b"");
@@ -195,7 +222,7 @@ impl P2pHelper {
             .ok()
             .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok());
         if pid.is_none() {
-            let detail = std::fs::read_to_string("/tmp/mta-rs-wpa.err")
+            let detail = std::fs::read_to_string(WPA_ERR)
                 .unwrap_or_default()
                 .lines()
                 .rev()
@@ -264,8 +291,8 @@ impl P2pHelper {
         run("ip", &["addr", "replace", &cidr, "dev", &group_ifname])?;
         // dnsmasq 必须真正存活：绑不上 67 端口时旧代码 `&` 后静默退出，
         // 表现就是"接收端连上热点却拿不到 IP，永远等不到 TCP"。
-        let _ = std::fs::write("/tmp/mta-rs-p2p-dnsmasq.err", b"");
-        let mut dc = std::process::Command::new("/usr/sbin/dnsmasq");
+        let _ = std::fs::write(DNSMASQ_ERR, b"");
+        let mut dc = std::process::Command::new(require_bin("dnsmasq")?);
         dc.args([
             "--no-daemon",
             "--no-resolv",
@@ -285,7 +312,7 @@ impl P2pHelper {
         match std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open("/tmp/mta-rs-p2p-dnsmasq.err")
+            .open(DNSMASQ_ERR)
         {
             Ok(f) => {
                 dc.stderr(f);
@@ -297,13 +324,13 @@ impl P2pHelper {
         let dns_child = dc.spawn().context("启动 dnsmasq 失败")?;
         let dns_pid = dns_child.id();
         std::thread::sleep(Duration::from_millis(400));
-        let alive = std::process::Command::new("kill")
+        let alive = std::process::Command::new(require_bin("kill")?)
             .args(["-0", &dns_pid.to_string()])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
         if !alive {
-            let detail = std::fs::read_to_string("/tmp/mta-rs-p2p-dnsmasq.err")
+            let detail = std::fs::read_to_string(DNSMASQ_ERR)
                 .unwrap_or_default()
                 .lines()
                 .rev()
@@ -342,7 +369,7 @@ impl P2pHelper {
         kill_stale_dnsmasq();
         if !st.group_ifname.is_empty() {
             let _ = run(
-                "/sbin/wpa_cli",
+                &require_bin("wpa_cli")?,
                 &["-i", &st.ifname, "p2p_group_remove", &st.group_ifname],
             );
             let cidr = format!("{GO_IP}/24");
@@ -379,14 +406,18 @@ fn spawn_station_monitor(ifname: String) {
             if !std::path::Path::new(&format!("/sys/class/net/{ifname}")).exists() {
                 break;
             }
-            let stations: Vec<String> = std::process::Command::new("/usr/sbin/iw")
-                .args(["dev", &ifname, "station", "dump"])
-                .output()
-                .map(|o| {
-                    String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .filter_map(|l| l.strip_prefix("Station ").map(|a| a.trim().to_string()))
-                        .collect()
+            let stations: Vec<String> = find_bin("iw")
+                .map(|bin| {
+                    std::process::Command::new(bin)
+                        .args(["dev", &ifname, "station", "dump"])
+                        .output()
+                        .map(|o| {
+                            String::from_utf8_lossy(&o.stdout)
+                                .lines()
+                                .filter_map(|l| l.strip_prefix("Station ").map(|a| a.trim().to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_default()
                 })
                 .unwrap_or_default();
             let n = stations.len();
@@ -448,7 +479,7 @@ fn run_sh(cmd: &str) -> Result<std::process::Output> {
 fn wpa_cli(ifname: &str, args: &[&str]) -> Result<String> {
     let mut full = vec!["-i", ifname];
     full.extend_from_slice(args);
-    let out = run("/sbin/wpa_cli", &full)?;
+    let out = run(&require_bin("wpa_cli")?, &full)?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if text.eq_ignore_ascii_case("FAIL") {
         anyhow::bail!("wpa_cli {} 返回 FAIL", args.join(" "));
@@ -465,7 +496,7 @@ fn wait_ctrl_socket(ifname: &str) -> Result<()> {
     for _ in 0..40 {
         if std::path::Path::new(&path).exists() {
             // 等 supplicant 真正响应
-            if let Ok(out) = run("/sbin/wpa_cli", &["-i", ifname, "ping"]) {
+            if let Ok(out) = run(&require_bin("wpa_cli")?, &["-i", ifname, "ping"]) {
                 if String::from_utf8_lossy(&out.stdout).trim() == "PONG" {
                     return Ok(());
                 }
@@ -501,8 +532,9 @@ fn wait_group_iface(ifname: &str) -> Result<String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // systemd ExecStop 调 --destroy：简短调用 D-Bus DestroyGroup 后退出。
-    if std::env::args().any(|a| a == "--destroy") {
+    // systemd ExecStop 调 --internal-destroy：简短调用 D-Bus DestroyGroup 后退出。
+    // 用户态调用已由 D-Bus 系统策略限定到安装用户（见本文件头注释）。
+    if std::env::args().any(|a| a == "--internal-destroy") {
         let conn = zbus::Connection::system().await?;
         let p = zbus::Proxy::new(
             &conn,

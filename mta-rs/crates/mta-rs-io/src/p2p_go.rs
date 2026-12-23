@@ -325,9 +325,12 @@ pub fn raise_ambient_caps() {
                 .raw_os_error()
                 .unwrap_or(0);
             if cap == CAP_NET_ADMIN {
+                let self_exe = std::env::current_exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "/usr/bin/mta-rs".into());
                 warn!(
-                    "[P2P] ambient 提升失败 errno={err}：文件能力缺少 inheritable（+i）。\
-                     请在真实终端执行：sudo setcap cap_net_admin,cap_net_bind_service,cap_net_raw+eip ~/.local/bin/mta-rs \
+                    "[P2P] ambient 提升失败 errno={err}：缺少文件能力 inheritable（+i）。\
+                     若从源码安装，请在真实终端执行：sudo setcap cap_net_admin,cap_net_bind_service,cap_net_raw+eip {self_exe} \
                      然后完全退出应用重新启动。当前 ip/dnsmasq 子进程将无法获得网络权限。"
                 );
             } else {
@@ -1037,7 +1040,7 @@ fn dnsmasq_command(ifname: &str, ip: &str) -> anyhow::Result<(String, Vec<String
         .iter()
         .find(|path| std::path::Path::new(path).exists())
         .map(|path| path.to_string())
-        .ok_or_else(|| anyhow!("未找到 dnsmasq（/usr/sbin/dnsmasq），无法为 P2P GO 提供 DHCP"))?;
+        .ok_or_else(|| anyhow!("未找到 dnsmasq，无法为 P2P GO 提供 DHCP"))?;
     let args = vec![
         "--no-daemon".to_string(),
         "--no-resolv".to_string(),

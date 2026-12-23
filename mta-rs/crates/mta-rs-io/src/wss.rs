@@ -360,53 +360,28 @@ fn save_and_unzip(
     let tmp = out_dir.join(format!(".mta_tmp_{safe}"));
 
     // 1) unzip 原样
-    let mut best = extract_with("unzip", &zip_path, &tmp);
-    let mut used = "unzip";
+    let files = extract_with_unzip(&zip_path, &tmp);
 
-    // 2) 结果不达标 → 7z（对 streaming zip / 偏移怪异的 zip 更宽容）
-    if !good_enough(&best, expected) {
-        let alt = extract_with_7z(&zip_path, &tmp);
-        if score(&alt, expected) > score(&best, expected) {
-            info!("[ZIP] 改用 7z 解压（unzip 结果不完整）");
-            best = alt;
-            used = "7z";
-        }
-    }
-
-    // 3) 还不行 → 修 EOCD 偏移再用 unzip
-    if !good_enough(&best, expected) {
-        let fixed = normalize_zip(zip_data);
-        if fixed != zip_data {
-            info!("[ZIP] 修正中央目录偏移后重试");
-            std::fs::write(&zip_path, &fixed)?;
-            let alt = extract_with("unzip", &zip_path, &tmp);
-            if score(&alt, expected) > score(&best, expected) {
-                best = alt;
-                used = "unzip(fixed)";
-            }
-        }
-    }
-
-    if best.is_empty() {
+    if files.is_empty() {
         return Err(anyhow!(
-            "解压失败（unzip/7z 都没解出文件），zip 保留在 {}",
+            "解压失败（unzip 没解出文件），zip 保留在 {}",
             zip_path.display()
         ));
     }
 
-    let bad = mismatch_count(&best, expected);
+    let bad = mismatch_count(&files, expected);
     if bad > 0 {
         warn!(
-            "[ZIP] 用 {used} 解出 {} 个文件，其中 {bad} 个大小不符（zip 保留在 {}）",
-            best.len(),
+            "[ZIP] 用 unzip 解出 {} 个文件，其中 {bad} 个大小不符（zip 保留在 {}）",
+            files.len(),
             zip_path.display()
         );
     } else {
-        info!("[ZIP] 用 {used} 解出 {} 个文件", best.len());
+        info!("[ZIP] 用 unzip 解出 {} 个文件", files.len());
     }
 
     let mut saved = Vec::new();
-    for (path, size) in best {
+    for (path, size) in files {
         let target = unique_path(out_dir, &path.file_name().unwrap_or_default());
         std::fs::rename(&path, &target)?;
         info!("[ZIP] 解出 {} ({} 字节)", target.display(), size);
@@ -420,21 +395,18 @@ fn save_and_unzip(
     Ok(saved)
 }
 
-fn extract_with(tool: &str, zip_path: &Path, tmp: &Path) -> Vec<(std::path::PathBuf, u64)> {
+fn extract_with_unzip(zip_path: &Path, tmp: &Path) -> Vec<(std::path::PathBuf, u64)> {
     let _ = std::fs::remove_dir_all(tmp);
     if std::fs::create_dir_all(tmp).is_err() {
         return Vec::new();
     }
-    let out = match tool {
-        "unzip" => std::process::Command::new("unzip")
-            .arg("-o")
-            .arg("-j")
-            .arg(zip_path)
-            .arg("-d")
-            .arg(tmp)
-            .output(),
-        _ => return Vec::new(),
-    };
+    let out = std::process::Command::new("unzip")
+        .arg("-o")
+        .arg("-j")
+        .arg(zip_path)
+        .arg("-d")
+        .arg(tmp)
+        .output();
     match out {
         Ok(o) => {
             if !o.status.success() {
@@ -448,35 +420,6 @@ fn extract_with(tool: &str, zip_path: &Path, tmp: &Path) -> Vec<(std::path::Path
         }
         Err(e) => {
             warn!("[ZIP] 调用 unzip 失败: {e}");
-            Vec::new()
-        }
-    }
-}
-
-fn extract_with_7z(zip_path: &Path, tmp: &Path) -> Vec<(std::path::PathBuf, u64)> {
-    let _ = std::fs::remove_dir_all(tmp);
-    if std::fs::create_dir_all(tmp).is_err() {
-        return Vec::new();
-    }
-    let out = std::process::Command::new("7z")
-        .arg("e")
-        .arg("-y")
-        .arg(format!("-o{}", tmp.display()))
-        .arg(zip_path)
-        .output();
-    match out {
-        Ok(o) => {
-            if !o.status.success() {
-                warn!(
-                    "[ZIP] 7z 退出码 {:?}: {}",
-                    o.status.code(),
-                    String::from_utf8_lossy(&o.stderr).trim().replace('\n', " ")
-                );
-            }
-            list_files(tmp)
-        }
-        Err(e) => {
-            warn!("[ZIP] 调用 7z 失败: {e}");
             Vec::new()
         }
     }
@@ -496,33 +439,6 @@ fn list_files(dir: &Path) -> Vec<(std::path::PathBuf, u64)> {
         .unwrap_or_default()
 }
 
-fn score(files: &[(std::path::PathBuf, u64)], expected: &[(String, u64)]) -> usize {
-    if expected.is_empty() {
-        return files.iter().filter(|(_, sz)| *sz > 0).count();
-    }
-    files
-        .iter()
-        .filter(|(p, sz)| {
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                return false;
-            };
-            expected
-                .iter()
-                .any(|(en, es)| en == name && (es == sz || *es == 0))
-        })
-        .count()
-}
-
-fn good_enough(files: &[(std::path::PathBuf, u64)], expected: &[(String, u64)]) -> bool {
-    if files.is_empty() {
-        return false;
-    }
-    if expected.is_empty() {
-        return files.iter().all(|(_, sz)| *sz > 0);
-    }
-    score(files, expected) >= expected.len() && files.iter().all(|(_, sz)| *sz > 0)
-}
-
 fn mismatch_count(files: &[(std::path::PathBuf, u64)], expected: &[(String, u64)]) -> usize {
     if expected.is_empty() {
         return files.iter().filter(|(_, sz)| *sz == 0).count();
@@ -539,35 +455,6 @@ fn mismatch_count(files: &[(std::path::PathBuf, u64)], expected: &[(String, u64)
             }
         })
         .count()
-}
-
-/// 发送端生成的 zip 有时 EOCD 里的“中央目录偏移”不对，
-/// 按 EOCD 的 cd_size 反推真实偏移并修正（最后手段）。
-fn normalize_zip(zip: &[u8]) -> Vec<u8> {
-    let mut d = zip.to_vec();
-    let Some(idx) = (0..d.len().saturating_sub(3))
-        .rev()
-        .find(|&i| d[i..i + 4] == *b"PK\x05\x06")
-    else {
-        return d;
-    };
-    if idx + 22 > d.len() {
-        return d;
-    }
-    let cd_size = u32::from_le_bytes([d[idx + 12], d[idx + 13], d[idx + 14], d[idx + 15]]) as usize;
-    let cd_off = u32::from_le_bytes([d[idx + 16], d[idx + 17], d[idx + 18], d[idx + 19]]) as usize;
-    if cd_size == 0 || cd_size == 0xFFFF_FFFF || cd_size > idx {
-        return d;
-    }
-    let real_start = idx - cd_size;
-    if real_start + 4 <= d.len()
-        && d[real_start..real_start + 4] == *b"PK\x01\x02"
-        && cd_off != real_start
-    {
-        info!("[ZIP] 修正中央目录偏移: {cd_off} -> {real_start}");
-        d[idx + 16..idx + 20].copy_from_slice(&(real_start as u32).to_le_bytes());
-    }
-    d
 }
 
 /// 目标目录重名时生成 `name_1.ext`、`name_2.ext`。
@@ -1005,7 +892,7 @@ pub async fn handle_p2p_with(payload: &[u8], out_dir: &Path, ctl: &SessionCtl) {
 
     let Some(host) = crate::wifi::connect_p2p(&info.ssid, &info.psk, &info.mac).await else {
         warn!("[PIPE] WiFi 连接失败");
-        ctl.emit(SessionEvent::Failed {
+        ctl.emit(SessionEvent::PreSessionFailed {
             task_id: info.id.clone(),
             reason: "连接发送端热点失败（热点可能已关闭，或 NetworkManager 拒绝）".into(),
         });
@@ -1027,74 +914,3 @@ pub async fn handle_p2p_with(payload: &[u8], out_dir: &Path, ctl: &SessionCtl) {
     crate::wifi::disconnect_p2p().await;
 }
 
-#[cfg(test)]
-mod zip_tests {
-    use super::normalize_zip;
-
-    fn le16(v: u16) -> [u8; 2] { v.to_le_bytes() }
-    fn le32(v: u32) -> [u8; 4] { v.to_le_bytes() }
-
-    fn make_zip() -> Vec<u8> {
-        let name = b"hello.txt";
-        let data = b"hi";
-        let mut local = Vec::new();
-        local.extend_from_slice(b"PK\x03\x04");
-        local.extend_from_slice(&le16(20));
-        local.extend_from_slice(&le16(0));
-        local.extend_from_slice(&le16(0));
-        local.extend_from_slice(&le16(0));
-        local.extend_from_slice(&le16(0));
-        local.extend_from_slice(&le32(0));
-        local.extend_from_slice(&le32(data.len() as u32));
-        local.extend_from_slice(&le32(data.len() as u32));
-        local.extend_from_slice(&le16(name.len() as u16));
-        local.extend_from_slice(&le16(0));
-        local.extend_from_slice(name);
-        local.extend_from_slice(data);
-
-        let mut central = Vec::new();
-        central.extend_from_slice(b"PK\x01\x02");
-        central.extend_from_slice(&le16(20));
-        central.extend_from_slice(&le16(20));
-        central.extend_from_slice(&le16(0));
-        central.extend_from_slice(&le16(0));
-        central.extend_from_slice(&le16(0));
-        central.extend_from_slice(&le16(0));
-        central.extend_from_slice(&le32(0));
-        central.extend_from_slice(&le32(data.len() as u32));
-        central.extend_from_slice(&le32(data.len() as u32));
-        central.extend_from_slice(&le16(name.len() as u16));
-        central.extend_from_slice(&le16(0));
-        central.extend_from_slice(&le16(0));
-        central.extend_from_slice(&le16(0));
-        central.extend_from_slice(&le16(0));
-        central.extend_from_slice(&le32(0));
-        central.extend_from_slice(&le32(0)); // local header offset
-        central.extend_from_slice(name);
-
-        let mut out = local;
-        out.extend_from_slice(&central);
-        out.extend_from_slice(b"PK\x05\x06");
-        out.extend_from_slice(&le16(0));
-        out.extend_from_slice(&le16(0));
-        out.extend_from_slice(&le16(1));
-        out.extend_from_slice(&le16(1));
-        out.extend_from_slice(&le32(central.len() as u32));
-        out.extend_from_slice(&le32(0)); // 坏偏移
-        out.extend_from_slice(&le16(0));
-        out
-    }
-
-    #[test]
-    fn fixes_zero_cd_offset() {
-        let zip = make_zip();
-        let fixed = normalize_zip(&zip);
-        let idx = fixed.len() - 22;
-        let cd_off = u32::from_le_bytes([
-            fixed[idx + 16], fixed[idx + 17], fixed[idx + 18], fixed[idx + 19],
-        ]) as usize;
-        // 中央目录必须指向 "PK\x01\x02"
-        assert_eq!(&fixed[cd_off..cd_off + 4], b"PK\x01\x02");
-        assert_ne!(cd_off, 0);
-    }
-}

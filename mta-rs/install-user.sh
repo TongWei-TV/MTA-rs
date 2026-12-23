@@ -58,7 +58,7 @@ echo "  mta-rs reset-bluetooth     复位蓝牙"
 echo "  mta-rs --help              全部用法"
 echo "提示：真 P2P GO 需要 CAP_NET_ADMIN；权限升级/重装需要重新设置。"
 
-# 下面两个 helper 必须装到系统目录（systemd system unit / 系统 D-Bus / polkit），
+# 下面两个 helper 必须装到系统目录（systemd system unit / 系统 D-Bus；蓝牙复位另需 polkit），
 # 单用户安装做不到。两个 helper 都是后端依赖，CLI 与 GTK 前端共用。
 
 # 蓝牙复位 helper：先编译，再走 root 安装脚本。
@@ -80,16 +80,21 @@ sudo -p '输入 root 密码: ' true
 sudo install -m755 "$P2P_SRC" "$P2P_BIN"
 sed "s|@BIN@|$P2P_BIN|g" crates/mta-rs-p2p-helper/data/mta-rs-p2p-helper.service | sudo tee "$P2P_UNIT" >/dev/null
 sed "s|@BIN@|$P2P_BIN|g" crates/mta-rs-p2p-helper/data/io.github.mta_rs.P2PHelper.service | sudo tee "$P2P_DBUS" >/dev/null
-sudo tee "$P2P_POLICY" >/dev/null <<'POLICY'
+APP_USER="${SUDO_USER:-$(id -un)}"
+sudo tee "$P2P_POLICY" >/dev/null <<POLICY
 <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<!-- 仅 root 持有名字；仅安装用户 $APP_USER 可调用；其余本地用户由 dbus-daemon 拒绝。 -->
 <busconfig>
   <policy user="root">
     <allow own="io.github.mta_rs.P2PHelper"/>
     <allow send_destination="io.github.mta_rs.P2PHelper"/>
   </policy>
-  <policy context="default">
+  <policy user="$APP_USER">
     <allow send_destination="io.github.mta_rs.P2PHelper"/>
+  </policy>
+  <policy context="default">
+    <deny send_destination="io.github.mta_rs.P2PHelper"/>
   </policy>
 </busconfig>
 POLICY

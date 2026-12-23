@@ -266,7 +266,10 @@ pub fn receive(opts: &Opts) -> Result<()> {
                 println!("[OK] 已保存 {} 个文件:", files.len());
                 for f in files { println!("      {}", f.display()); }
             }
-            Ok(RecvEvent::Session(SessionEvent::Failed { reason, .. })) => println!("[ERR] {reason}"),
+            Ok(RecvEvent::Session(SessionEvent::Failed { reason, .. }))
+            | Ok(RecvEvent::Session(SessionEvent::PreSessionFailed { reason, .. })) => {
+                println!("[ERR] {reason}")
+            }
             Ok(RecvEvent::Session(SessionEvent::Rejected { task_id })) => println!("[REQ] 已拒绝 {task_id}"),
             Ok(RecvEvent::Session(SessionEvent::Incomplete { received, expected, .. })) => {
                 println!("[WARN] 文件未收齐: {received:?}/{expected}");
