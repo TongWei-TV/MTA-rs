@@ -1,5 +1,5 @@
 #!/bin/sh
-# 卸载 / 清理 MTA-Linux 的所有安装痕迹（覆盖三代命名：mtapy / mta-linux / mta-rs）。
+# 卸载 / 清理 MTA-rs 的所有安装痕迹（覆盖三代命名：mtapy / mta-linux / mta-rs）。
 #
 # 用法：
 #   sh uninstall.sh              # 卸载程序与服务，保留用户配置/下载文件（默认）
@@ -12,7 +12,7 @@ cd "$(dirname "$0")"
 PURGE=0
 [ "${1:-}" = "--purge" ] && PURGE=1
 
-echo "=== MTA-Linux 卸载 / 清理 ==="
+echo "=== MTA-rs 卸载 / 清理 ==="
 echo "模式: $([ "$PURGE" -eq 1 ] && echo '卸载 + 删除配置(--purge)' || echo '卸载（保留配置/下载）')"
 
 # ---------- 1. 停止并禁用 systemd 服务（root）----------
