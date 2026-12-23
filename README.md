@@ -93,6 +93,7 @@ GTK 前端无常驻窗口，由通知 + 托盘驱动：`mta-rs-gtk`。
 
 - 源码（Rust、GTK/CLI 程序及构建脚本）：[GPL-3.0](LICENSE-CODE)
 - 文档（`docs/` 及协议/逆向笔记）：[CC BY 4.0](LICENSE-DOCS)，允许自由复制、改编与商用，仅要求保留署名（TongWei-TV）
+- 品牌图标（`mta-rs/resources/icons/brands/device_*.png`）：提取自魅族互传（`com.meizu.share` 6.1.14）安装包，版权归珠海魅族科技有限公司及相关厂商所有，仅用于互操作设备识别展示；如需再分发请自行评估商标与版权风险
 
 本项目为独立互操作实现，非官方产品。
 
@@ -104,6 +105,6 @@ GTK 前端无常驻窗口，由通知 + 托盘驱动：`mta-rs-gtk`。
 - [kmod-midori/CatShare](https://github.com/kmod-midori/CatShare) — Android 互传联盟实现，MIT（Copyright 2025 Midori Kochiya）
 - [shih945/NekoShare](https://gitcode.com/shih945/NekoShare) — 鸿蒙 LocalSend 客户端，Apache-2.0
 
-此外，项目借助 AI 工具对魅族互传与小米互传的 APK 进行拆包分析，归纳广播、GATT、WSS 与凭据规则（结论见 `docs/通信方法与数据构造规则.md`）；这些 APK 归属各手机厂商，本项目未包含或分发其任何代码与资源。
+此外，项目借助 AI 工具对魅族互传与小米互传的 APK 进行拆包分析，归纳广播、GATT、WSS 与凭据规则（结论见 `docs/通信方法与数据构造规则.md`）；除上述品牌图标外，本项目未包含或分发这些 APK 的代码与资源。
 
 本项目与上述项目无隶属关系。
