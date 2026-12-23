@@ -10,7 +10,8 @@ if [ -f "$ROOT/.run/gtk-env.sh" ]; then
     . "$ROOT/.run/gtk-env.sh"
 fi
 
-cargo build --release --workspace --offline
+# 默认在线拉依赖；本机离线缓存可用时可通过 CARGO_NET_OFFLINE=true 离线构建
+cargo build --release --workspace
 
 VERSION=0.1.0
 ARCH=amd64
@@ -20,6 +21,11 @@ mkdir -p "$PKGDIR"
 # 渲染三个二进制包的 control，生成各包精确的 ${shlibs:Depends}。
 # dpkg-shlibdeps 要求 ./debian/control 是含 Source 段的源码 control；
 # 先装配好二进制到临时库目录，再逐包分析，避免把 GTK 依赖混进 CLI/common。
+# 若本机用本地 GTK sysroot 构建，需要把 -l 指向它（仅在本工作区存在时追加）。
+SHLIBDEPS_SYSROOT=""
+if [ -d "$ROOT/.gtk-sysroot/usr/lib/x86_64-linux-gnu" ]; then
+    SHLIBDEPS_SYSROOT="-l$ROOT/.gtk-sysroot/usr/lib/x86_64-linux-gnu"
+fi
 # 公共部分：运行时资源 + 两个 root helper + systemd / D-Bus / polkit 配置。
 COMMON="$PKGDIR/common"
 install -d -m755 "$COMMON/DEBIAN" "$COMMON/usr/bin" \
@@ -105,8 +111,9 @@ chmod 755 "$GTK/DEBIAN/postinst"
 # 所有二进制已就位，逐包用 dpkg-shlibdeps 生成精确的 ${shlibs:Depends}。
 cp debian-control.in debian/control
 for pkg in common cli gtk; do
+    # shellcheck disable=SC2086
     dpkg-shlibdeps --ignore-missing-info -O \
-        -l"$ROOT/.gtk-sysroot/usr/lib/x86_64-linux-gnu" \
+        $SHLIBDEPS_SYSROOT \
         "$PKGDIR/$pkg"/usr/bin/* > "$PKGDIR/$pkg/DEBIAN/substvars.tmp"
 done
 rm -f debian/control
