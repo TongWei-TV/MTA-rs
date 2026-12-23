@@ -44,9 +44,7 @@ sed "s|@BIN@|/usr/bin/mta-rs-bt-helper|g" \
 install -m644 crates/mta-rs-bt-helper/data/io.github.mta_rs.bluetooth_reset.policy \
     "$COMMON/usr/share/polkit-1/actions/"
 install -m644 crates/mta-rs-bt-helper/data/io.github.mta_rs.BluetoothReset.conf \
-    "$COMMON/usr/share/dbus-1/system.d/" 2>/dev/null || \
-    cp debian/usr/share/dbus-1/system.d/io.github.mta_rs.BluetoothReset.conf \
-        "$COMMON/usr/share/dbus-1/system.d/"
+    "$COMMON/usr/share/dbus-1/system.d/"
 
 sed "s|@BIN@|/usr/bin/mta-rs-p2p-helper|g" \
     crates/mta-rs-p2p-helper/data/mta-rs-p2p-helper.service \
@@ -55,7 +53,7 @@ sed "s|@BIN@|/usr/bin/mta-rs-p2p-helper|g" \
     crates/mta-rs-p2p-helper/data/io.github.mta_rs.P2PHelper.service \
     > "$COMMON/usr/share/dbus-1/system-services/io.github.mta_rs.P2PHelper.service"
 # @APP_USER@ 留在 deb 内，由 postinst 按实际安装用户替换（D-Bus 策略只放行该用户）。
-cp debian/usr/share/dbus-1/system.d/io.github.mta_rs.P2PHelper.conf \
+cp crates/mta-rs-p2p-helper/data/io.github.mta_rs.P2PHelper.conf \
     "$COMMON/usr/share/dbus-1/system.d/"
 
 chmod 644 "$COMMON"/lib/systemd/system/*.service \
