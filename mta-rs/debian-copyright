@@ -1,0 +1,21 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: mta-rs
+Source: MTA-LINUX 本地仓库
+
+Files: *
+Copyright: 2026 TongWei-TV <1639393308@qq.com>
+License: GPL-3
+
+Files: docs/*
+Copyright: 2026 TongWei-TV <1639393308@qq.com>
+License: CC-BY-4.0
+
+License: GPL-3
+ GNU GENERAL PUBLIC LICENSE Version 3, 29 June 2007
+ Full license text: /usr/share/common-licenses/GPL-3 (also LICENSE-CODE in source tree).
+ On Debian systems the complete text is in /usr/share/common-licenses/GPL-3.
+
+License: CC-BY-4.0
+ Creative Commons Attribution 4.0 International.
+ Full license text: LICENSE-DOCS in source tree;
+ <https://creativecommons.org/licenses/by/4.0/legalcode>

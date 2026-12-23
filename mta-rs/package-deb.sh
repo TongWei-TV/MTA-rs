@@ -33,7 +33,8 @@ install -d -m755 "$COMMON/DEBIAN" "$COMMON/usr/bin" \
     "$COMMON/lib/systemd/system" \
     "$COMMON/usr/share/dbus-1/system-services" \
     "$COMMON/usr/share/dbus-1/system.d" \
-    "$COMMON/usr/share/polkit-1/actions"
+    "$COMMON/usr/share/polkit-1/actions" \
+    "$COMMON/usr/share/doc/mta-rs-common"
 
 install -m755 target/release/mta-rs-bt-helper "$COMMON/usr/bin/"
 install -m755 target/release/mta-rs-p2p-helper "$COMMON/usr/bin/"
@@ -66,6 +67,7 @@ chmod 644 "$COMMON"/lib/systemd/system/*.service \
     "$COMMON"/usr/share/dbus-1/system-services/* \
     "$COMMON"/usr/share/dbus-1/system.d/* \
     "$COMMON"/usr/share/polkit-1/actions/*
+install -m644 debian-copyright "$COMMON/usr/share/doc/mta-rs-common/copyright"
 install -m755 debian-common-postinst "$COMMON/DEBIAN/postinst"
 install -m755 debian-common-prerm "$COMMON/DEBIAN/prerm"
 install -m755 debian-common-postrm "$COMMON/DEBIAN/postrm"
@@ -74,6 +76,8 @@ install -m755 debian-common-postrm "$COMMON/DEBIAN/postrm"
 CLI="$PKGDIR/cli"
 install -d -m755 "$CLI/DEBIAN" "$CLI/usr/bin"
 install -m755 target/release/mta-rs "$CLI/usr/bin/"
+install -d -m755 "$CLI/usr/share/doc/mta-rs-cli"
+install -m644 debian-copyright "$CLI/usr/share/doc/mta-rs-cli/copyright"
 install -m755 debian-cli-postinst "$CLI/DEBIAN/postinst"
 install -m755 debian-cli-prerm "$CLI/DEBIAN/prerm"
 
@@ -82,8 +86,10 @@ GTK="$PKGDIR/gtk"
 install -d -m755 "$GTK/DEBIAN" "$GTK/usr/bin" \
     "$GTK/usr/share/applications" \
     "$GTK/usr/share/dbus-1/services" \
-    "$GTK/usr/share/icons/hicolor/scalable/apps"
+    "$GTK/usr/share/icons/hicolor/scalable/apps" \
+    "$GTK/usr/share/doc/mta-rs-gtk"
 install -m755 target/release/mta-rs-gtk "$GTK/usr/bin/"
+install -m644 debian-copyright "$GTK/usr/share/doc/mta-rs-gtk/copyright"
 install -m644 resources/icons/mta-rs-app-icon.svg \
     "$GTK/usr/share/icons/hicolor/scalable/apps/io.github.mta_rs.MtaRs.svg"
 sed "s|@BIN@|/usr/bin/mta-rs-gtk|g" \
