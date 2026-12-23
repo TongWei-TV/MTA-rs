@@ -64,6 +64,7 @@ dsh-plugin-rtw88-p2p/
 # ---- 本地协作/待办记录（非项目成果，不入库）----
 /TODO.md
 /AGENTS.md
-# 本地参考表格 / 蓝牙抓包文本（非项目成果，不入库）
+# 本地参考表格 / 蓝牙抓包文本 / SIG 分配表（非项目成果，不入库）
 /SIG.xlsx
 /.btm_meizu.txt
+/Bluetooth_SIG_Assigned_Numbers_2026-12-09.html
