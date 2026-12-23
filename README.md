@@ -104,4 +104,6 @@ GTK 前端无常驻窗口，由通知 + 托盘驱动：`mta-rs-gtk`。
 - [kmod-midori/CatShare](https://github.com/kmod-midori/CatShare) — Android 互传联盟实现，MIT（Copyright 2025 Midori Kochiya）
 - [shih945/NekoShare](https://gitcode.com/shih945/NekoShare) — 鸿蒙 LocalSend 客户端，Apache-2.0
 
+此外，项目借助 AI 工具对魅族互传与小米互传的 APK 进行拆包分析，归纳广播、GATT、WSS 与凭据规则（结论见 `docs/通信方法与数据构造规则.md`）；这些 APK 归属各手机厂商，本项目未包含或分发其任何代码与资源。
+
 本项目与上述项目无隶属关系。
