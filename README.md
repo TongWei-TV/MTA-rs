@@ -27,7 +27,7 @@ docs/                   框架与技术实现、通信构造规则、交互设�
 
 ## 依赖
 
-- 编译期：Rust（edition 2021）、`pkg-config`、`libgtk-4-dev`、`libadwaita-1-dev`（只编 CLI 可不需要 GTK dev 包）；打包另需 `dpkg-shlibdeps`、`dpkg-deb`、`python3`。
+- 编译期：Rust（edition 2021）、`pkg-config`、`libgtk-4-dev`、`libadwaita-1-dev`（只编 CLI 可不需要 GTK dev 包）；打包另需 `dpkg-shlibdeps`、`dpkg-deb`、`awk`、`sed`。
 - 运行期：BlueZ、D‑Bus、systemd、polkit、`wpasupplicant`、`dnsmasq-base`、`iw`、`iproute2`、`unzip` 等；发行版包名见 `mta-rs/debian-control.in`。
 - 真 Wi‑Fi Direct GO 建组需要 root 或 `CAP_NET_ADMIN`；安装脚本会部署两个 root D‑Bus helper，发送时无需每次弹管理员密码。
 

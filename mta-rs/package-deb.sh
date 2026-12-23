@@ -118,31 +118,40 @@ for pkg in common cli gtk; do
 done
 rm -f debian/control
 
-ROOT="$ROOT" python3 - <<'PY'
-import re, pathlib, os
-ctrl = pathlib.Path('debian-control.in').read_text()
-stanzas = [s for s in ctrl.split('\n\n') if s.strip()]
-root = os.environ.get('ROOT') or os.path.abspath('..')
-for pkg in ('common', 'cli', 'gtk'):
-    d = pathlib.Path(root) / 'pkg' / pkg / 'DEBIAN'
-    sub = {}
-    for line in (d / 'substvars.tmp').read_text().splitlines():
-        sep = '=' if '=' in line else ':'
-        if sep in line:
-            k, v = line.split(sep, 1)
-            sub[k.strip()] = v.strip()
-    sub['shlibs:Depends'] = sub.get('shlibs:Depends', '').rstrip(', ')
-    sub['misc:Depends'] = ''
-    binary = [s for s in stanzas if s.startswith('Package: mta-rs-' + pkg + '\n')][0]
-    rendered = re.sub(r'\$\{([^}]+)\}', lambda m: sub.get(m.group(1), ''), binary).rstrip() + '\n'
-    rendered = re.sub(r',\s*,', ',', rendered)
-    rendered = rendered.replace(
-        'Package: mta-rs-' + pkg + '\n',
-        'Package: mta-rs-' + pkg + '\nVersion: 0.1.0\nSection: net\nPriority: optional\n'
-        'Maintainer: MTA-rs <mta-rs@local>\n', 1)
-    (d / 'control').write_text(rendered)
-    (d / 'substvars.tmp').unlink(missing_ok=True)
-PY
+# 用 POSIX awk 渲染三个包的 control：替换 ${shlibs:Depends}/${misc:Depends}
+# 为 dpkg-shlibdeps 输出，补上二进制包元字段，并清理多余逗号。
+for pkg in common cli gtk; do
+    d="$PKGDIR/$pkg/DEBIAN"
+    SHLIBS=$(sed -n 's/^shlibs:Depends[=:] *//p' "$d/substvars.tmp" | sed 's/[, ]*$//')
+    CONTROL_TMP="$d/control.tmp" \
+    CONTROL_OUT="$d/control" \
+    BIN_PKG="mta-rs-$pkg" \
+    BIN_VERSION="$VERSION" \
+    SHLIBS="$SHLIBS" \
+    awk '
+        BEGIN { in_pkg = 0 }
+        /^Package: / {
+            in_pkg = ($2 == ENVIRON["BIN_PKG"])
+            if (in_pkg) {
+                print
+                print "Version: " ENVIRON["BIN_VERSION"]
+                print "Section: net"
+                print "Priority: optional"
+                print "Maintainer: MTA-rs <mta-rs@local>"
+            }
+            next
+        }
+        in_pkg {
+            line = $0
+            gsub(/\$\{shlibs:Depends\}/, ENVIRON["SHLIBS"], line)
+            gsub(/\$\{misc:Depends\}/, "", line)
+            gsub(/,[[:space:]]*,/, ",", line)
+            print line
+        }
+    ' debian-control.in > "$d/control.tmp"
+    sed -e :a -e '/^[[:space:]]*$/{$d;N;ba' -e '}' "$d/control.tmp" > "$d/control"
+    rm -f "$d/control.tmp" "$d/substvars.tmp"
+done
 
 for pkg in common cli gtk; do
     dpkg-deb --root-owner-group -b "$PKGDIR/$pkg" \
