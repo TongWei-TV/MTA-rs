@@ -4,6 +4,10 @@ Linux 上的互传联盟（MTA）协议实现，纯 Rust，与 Android 手机互
 
 单仓单分支、后端仅一份：后端 crate 零 GUI 依赖，对外只暴露 `Event`/`Command` 异步通道；CLI（`mta-rs`）与 GTK4/Adwaita（`mta-rs-gtk`）是同一组 API 的两个独立前端，也可按同一契约接入新前端。
 
+代码和实现质量应该不高，全程指挥AI进行，缺少代码review，全程靠方案复盘评审、逻辑审核和测试验证来推进，主要成果测试由人工完成。
+
+docs/内的文档应当足够指导有能力的开发者对基本功能进行全新实现，可以参考。
+
 ## 目录结构
 
 ```
@@ -91,3 +95,13 @@ GTK 前端无常驻窗口，由通知 + 托盘驱动：`mta-rs-gtk`。
 - 文档（`docs/` 及协议/逆向笔记）：[CC BY 4.0](LICENSE-DOCS)，允许自由复制、改编与商用，仅要求保留署名（TongWei-TV）
 
 本项目为独立互操作实现，非官方产品。
+
+### 参考项目
+
+协议研究与设计对照参考了以下开源项目（未复制其源码；各自的版权与许可归原作者所有）：
+
+- [est/mtapy](https://github.com/est/mtapy) — Python MTA 协议实现，GPL-3.0
+- [kmod-midori/CatShare](https://github.com/kmod-midori/CatShare) — Android 互传联盟实现，MIT（Copyright 2025 Midori Kochiya）
+- [shih945/NekoShare](https://gitcode.com/shih945/NekoShare) — 鸿蒙 LocalSend 客户端，Apache-2.0
+
+本项目与上述项目无隶属关系。
