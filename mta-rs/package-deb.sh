@@ -134,7 +134,7 @@ for pkg in ('common', 'cli', 'gtk'):
     rendered = rendered.replace(
         'Package: mta-rs-' + pkg + '\n',
         'Package: mta-rs-' + pkg + '\nVersion: 0.1.0\nSection: net\nPriority: optional\n'
-        'Maintainer: MTA-Linux <mta-rs@local>\n', 1)
+        'Maintainer: MTA-rs <mta-rs@local>\n', 1)
     (d / 'control').write_text(rendered)
     (d / 'substvars.tmp').unlink(missing_ok=True)
 PY

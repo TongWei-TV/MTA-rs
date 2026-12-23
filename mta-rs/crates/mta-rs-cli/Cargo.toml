@@ -3,7 +3,7 @@ name = "mta-rs-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "MTA-Linux 纯终端前端：无子命令=接收，send/config/reset-bluetooth 子命令"
+description = "MTA-rs 纯终端前端：无子命令=接收，send/config/reset-bluetooth 子命令"
 
 [[bin]]
 name = "mta-rs"

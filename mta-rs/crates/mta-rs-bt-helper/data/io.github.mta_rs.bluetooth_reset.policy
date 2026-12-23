@@ -3,7 +3,7 @@
  "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <policyconfig>
-  <vendor>MTA-Linux</vendor>
+  <vendor>MTA-rs</vendor>
   <vendor_url>https://github.com/mta-rs</vendor_url>
 
   <action id="io.github.mta_rs.bluetooth_reset">

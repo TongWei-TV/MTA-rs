@@ -1,7 +1,7 @@
 Source: mta-rs
 Section: net
 Priority: optional
-Maintainer: MTA-Linux <mta-rs@local>
+Maintainer: MTA-rs <mta-rs@local>
 Build-Depends: debhelper-compat (= 13)
 
 Package: mta-rs-common

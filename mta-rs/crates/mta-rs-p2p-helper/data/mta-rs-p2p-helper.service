@@ -1,5 +1,5 @@
 [Unit]
-Description=MTA-Linux P2P GO helper (root)
+Description=MTA-rs P2P GO helper (root)
 After=network.target dbus.service
 Wants=network.target
 
