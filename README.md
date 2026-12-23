@@ -93,7 +93,7 @@ GTK 前端无常驻窗口，由通知 + 托盘驱动：`mta-rs-gtk`。
 
 - 源码（Rust、GTK/CLI 程序及构建脚本）：[GPL-3.0](LICENSE-CODE)
 - 文档（`docs/` 及协议/逆向笔记）：[CC BY 4.0](LICENSE-DOCS)，允许自由复制、改编与商用，仅要求保留署名（TongWei-TV）
-- 品牌图标（`mta-rs/resources/icons/brands/device_*.png`）：提取自魅族互传（`com.meizu.share` 6.1.14）安装包，版权归珠海魅族科技有限公司及相关厂商所有，仅用于互操作设备识别展示；如需再分发请自行评估商标与版权风险
+- 品牌图标（`mta-rs/resources/icons/brands/device_*.png`）：提取自魅族互传（`com.meizu.share` 6.1.14）安装包，但图案内容是小米、Redmi、OPPO、realme、vivo、一加、三星、魅族等**各手机厂商自己的商标/logo**，版权与商标权归各对应厂商（并非魅族）所有；本项目仅用于互操作设备识别展示，如需再分发请自行评估商标与版权风险
 
 本项目为独立互操作实现，非官方产品。
 

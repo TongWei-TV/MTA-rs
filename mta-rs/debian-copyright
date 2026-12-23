@@ -11,16 +11,17 @@ Copyright: 2026 TongWei-TV <1639393308@qq.com>
 License: CC-BY-4.0
 
 Files: mta-rs/resources/icons/brands/device_*.png
-Copyright: Meizu and respective brand owners
+Copyright: Respective device manufacturers (Xiaomi, Redmi, OPPO, realme, vivo, OnePlus, Samsung, Meizu, etc.)
 License: third-party-assets
-Comment: Extracted from Meizu Share (com.meizu.share 6.1.14) APK;
- used solely for interoperability device identification. No redistribution
- permission is claimed.
+Comment: Extracted from the Meizu Share (com.meizu.share 6.1.14) APK;
+ the images themselves are the trademarks/logos of the respective phone
+ manufacturers, not Meizu's. Used solely for interoperability device
+ identification. No redistribution permission is claimed.
 
 License: third-party-assets
- These brand icons are extracted from the Meizu Share APK and remain the
- property of Meizu and the respective trademark/copyright holders. See
- README.md ("许可") for details.
+ These brand icons contain the logos of their respective device
+ manufacturers and remain the property of those trademark/copyright
+ holders (not of the APK provider). See README.md ("许可") for details.
 
 License: GPL-3
  GNU GENERAL PUBLIC LICENSE Version 3, 29 June 2007
