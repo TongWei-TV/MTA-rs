@@ -12,11 +12,7 @@ MimeType=text/plain;image/*;video/*;audio/*;application/pdf;application/zip;appl
 StartupNotify=false
 DBusActivatable=true
 X-GNOME-UsesNotifications=true
-Actions=send;settings;open-folder;
-
-[Desktop Action send]
-Name=使用 MTA 发送
-Exec=@BIN@ %F
+Actions=settings;open-folder;
 
 [Desktop Action settings]
 Name=设置

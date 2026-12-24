@@ -60,9 +60,9 @@ sh uninstall.sh         # 卸载清理
 ```sh
 cd mta-rs
 sh package-deb.sh
-# mta-rs-common_0.1.0_amd64.deb  共用资源 + 双 root helper + systemd/D-Bus/polkit 配置
-# mta-rs-cli_0.1.0_amd64.deb     CLI 前端（Depends: mta-rs-common）
-# mta-rs-gtk_0.1.0_amd64.deb     GTK4 前端（Depends: mta-rs-common）
+# mta-rs-common_0.1.1_amd64.deb  共用资源 + 双 root helper + systemd/D-Bus/polkit 配置
+# mta-rs-cli_0.1.1_amd64.deb     CLI 前端（Depends: mta-rs-common）
+# mta-rs-gtk_0.1.1_amd64.deb     GTK4 前端（Depends: mta-rs-common）
 ```
 
 ## 使用
@@ -88,6 +88,7 @@ GTK 前端无常驻窗口，由通知 + 托盘驱动：`mta-rs-gtk`。
 - [纯 CLI 后端交互说明书](docs/纯CLI后端交互说明书.md)：CLI 命令、终端交互与实现映射
 - [交互设计说明书](docs/交互设计说明书.md)：用户流程与界面行为
 - [日志文案清单](docs/日志文案清单.md)：日志前缀与文案索引
+- [发布说明 v0.1.1](docs/发布说明-v0.1.1.md)：本次版本变更、安装与已知边界
 
 ## 许可
 

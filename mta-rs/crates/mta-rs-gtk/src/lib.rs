@@ -37,7 +37,7 @@ pub fn run() -> glib::ExitCode {
     // 默认静默启动：接收服务在托盘/后台运行，不弹设置窗口。
     // --settings  显式打开设置；--hidden 保留兼容（等同默认行为）。
     let show_settings = std::env::args().any(|a| a == "--settings");
-    // HANDLES_OPEN：文件管理器右键「用 MTA 发送」传 %F 文件时，
+    // HANDLES_OPEN：命令行传文件参数（%F）时，
     // GApplication 通过 open 信号把 GFile 列表送进来，而不是 activate。
     // 用 AdwApplication 作为应用壳：build() 会注册启动钩子自动调用 adw_init()，
     // 让 adw 控件获得完整的样式/类型注册（深色模式、accent、间距等）。
@@ -91,7 +91,7 @@ pub fn run() -> glib::ExitCode {
         });
     }
     {
-        // 文件管理器选中文件 → 右键「用 MTA 发送」→ 这里收到文件列表。
+        // 命令行带文件参数启动 → 这里收到文件列表并唤起发送面板。
         let ui = ui.clone();
         app.connect_open(move |_, files, _| {
             tracing::info!("[OPEN] 收到 {} 个文件参数", files.len());

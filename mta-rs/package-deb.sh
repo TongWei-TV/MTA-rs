@@ -1,8 +1,8 @@
 #!/bin/sh
 # 从当前源码树构建 mta-rs 三个平级 .deb（不需要 root，产物写到工作区）：
-#   mta-rs-common_0.1.0_amd64.deb  共用资源 + 两个 root helper
-#   mta-rs-cli_0.1.0_amd64.deb     CLI 前端（Depends: mta-rs-common）
-#   mta-rs-gtk_0.1.0_amd64.deb     GTK4 前端（Depends: mta-rs-common）
+#   mta-rs-common_0.1.1_amd64.deb  共用资源 + 两个 root helper
+#   mta-rs-cli_0.1.1_amd64.deb     CLI 前端（Depends: mta-rs-common）
+#   mta-rs-gtk_0.1.1_amd64.deb     GTK4 前端（Depends: mta-rs-common）
 set -eu
 cd "$(dirname "$0")"
 ROOT=$(cd .. && pwd)
@@ -13,7 +13,7 @@ fi
 # 默认在线拉依赖；本机离线缓存可用时可通过 CARGO_NET_OFFLINE=true 离线构建
 cargo build --release --workspace
 
-VERSION=0.1.0
+VERSION=0.1.1
 ARCH=amd64
 PKGDIR="$ROOT/pkg"
 mkdir -p "$PKGDIR"
