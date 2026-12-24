@@ -104,7 +104,7 @@ GTK 前端无常驻窗口，由通知 + 托盘驱动：`mta-rs-gtk`。
 
 - [est/mtapy](https://github.com/est/mtapy) — Python MTA 协议实现，GPL-3.0；项目初始阶段用它抓取通信数据并归纳协议规律
 - [kmod-midori/CatShare](https://github.com/kmod-midori/CatShare) — Android 互传联盟实现，MIT（Copyright 2025 Midori Kochiya）
-- [shih945/NekoShare](https://gitcode.com/shih945/NekoShare) — 鸿蒙 LocalSend 客户端，Apache-2.0
+- [zheznanohana/nekodrop](https://github.com/zheznanohana/nekodrop) — Windows 上原生收发 AirDrop 及多种互传协议的客户端（含安卓互传联盟），GPL-2.0
 
 此外，项目借助 AI 工具对魅族互传与小米互传的 APK 进行拆包分析，归纳广播、GATT、WSS 与凭据规则（结论见 `docs/通信方法与数据构造规则.md`）；除上述品牌图标外，本项目未包含或分发这些 APK 的代码与资源。
 
