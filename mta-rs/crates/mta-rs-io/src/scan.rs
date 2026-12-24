@@ -117,25 +117,16 @@ where
         return;
     }
     let uuid_str: Vec<String> = uuids.into_iter().map(|u| u.to_string()).collect();
-    // MTA 设备是发现链路的核心信号，用 info；非 MTA 的普通 BLE 设备只作背景观测，
-    // 降到 debug，避免默认 info 级别下刷屏淹没判别信息。
-    if mta {
-        info!(
-            "[CAP][SCAN-DEV] addr={} name={:?} rssi={} uuids=[{}] mta=true",
-            addr,
-            name,
-            rssi,
-            uuid_str.join(",")
-        );
-    } else {
-        tracing::debug!(
-            "[CAP][SCAN-DEV] addr={} name={:?} rssi={} uuids=[{}] mta=false",
-            addr,
-            name,
-            rssi,
-            uuid_str.join(",")
-        );
-    }
+    // 每台设备的逐条扫描信息都降到 debug，避免默认 info 级别下刷屏淹没发送/接收状态输出；
+    // 需要细查发现链路时把 RUST_LOG 调到 debug（或 trace）即可看到。
+    tracing::debug!(
+        "[CAP][SCAN-DEV] addr={} name={:?} rssi={} uuids=[{}] mta={}",
+        addr,
+        name,
+        rssi,
+        uuid_str.join(","),
+        mta
+    );
 }
 
 /// 收集一次设备属性，返回是否发现 MTA 设备。

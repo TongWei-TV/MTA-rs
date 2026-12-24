@@ -39,7 +39,7 @@ $ mta-rs --dir ~/下载/MTAShare        # 等价于 mta-rs receive --dir ...
 │   • IMG_20261218.jpg (3200000 字节)      │
 │   • note.txt (45678 字节)                │
 └────────────────────────────────────┘
-接受 [IMG_20261218.jpg, note.txt]? [Y/n] (回车=接受，120s 内不输入=拒绝本次，服务继续待机): y
+接受 [IMG_20261218.jpg, note.txt]? [Y/n] (回车=接受，30s 内不输入=拒绝本次，服务继续待机): y
 [DL] 20% · 649135/3245678
 [DL] 100% · 3245678/3245678
 [OK] 已保存 2 个文件:
@@ -53,7 +53,7 @@ $ mta-rs --dir ~/下载/MTAShare        # 等价于 mta-rs receive --dir ...
 - 进度/结果由 `SessionEvent::{Progress,Saved,Failed,PreSessionFailed,Rejected,Incomplete,PeerTerminated,CancelledByUser,Text}` 分别打印（`[DL]`/`[OK]`/`[ERR]`/`[REQ]`/`[WARN]`/`[STOP]`/`[CANCEL]`/`[TEXT]`）；`RecvEvent::{Ble,WaitingBluetooth,Power,AdvRetrying,DeviceName}` 打印状态行，`RecvEvent::Error` 打印 `[FATAL]`；
 - 传输中按 `c` + 回车 → `Command::CancelTransfer{task_id}`（只取消当前传输）；实际 `receive()` 事件循环未单独绑定 `c` 键（当前空闲时 stdin 仅在 Request 询问处读取），取消传输入口以 GTK 提供的通知按钮为主；
 - Ctrl-C → `Command::ForceShutdown`（立即断开 BLE、取消传输、注销广播/GATT 后退出；CLI 不走优雅关闭）；
-- y/n 不回应时**完全沿用后端 `ASK_TIMEOUT=120s`**（CLI 读行带 120s 超时、不主动回拒绝），由后端 `DecisionHub::ask()` 兜底按拒绝处理；只影响这一次请求，**不停止广播/GATT**，手机可重发。
+- y/n 不回应时**完全沿用后端 `ASK_TIMEOUT=30s`**（CLI 读行带 30s 超时、不主动回拒绝），由后端 `DecisionHub::ask()` 兜底按拒绝处理；只影响这一次请求，**不停止广播/GATT**，手机可重发。
 
 ### 1.3 发送端终端会话示例
 
@@ -100,7 +100,7 @@ $ mta-rs send ~/Pictures/a.jpg
 | `config::load()` + `--dir/--name/--auto-accept/--encrypt` 覆盖 | 从 `~/.config/mta-rs/config.json` 加载并填充 `RecvConfig`；`MTA_ADV_BRAND` 设为 `{:#04x}` |
 | `capability::refresh()` | 启动前更新无线网卡能力位（先于广播注册） |
 | `recv_service::spawn(recv_cfg, events_tx, cmd_rx) -> JoinHandle<()>` | 原样调用（`events.rs` 均为 `async_channel::unbounded`） |
-| `RecvEvent::Session(SessionEvent::Request{task_id,files,total_size})` | 醒目框打印清单，stdin 读 y/n（回车=接受，120s 超时） |
+| `RecvEvent::Session(SessionEvent::Request{task_id,files,total_size})` | 醒目框打印清单，stdin 读 y/n（回车=接受，30s 超时） |
 | `Command::Decide{task_id, accept}` | 用户的 y/n 回传 |
 | `Command::CancelTransfer{task_id}` | 后端提供的传输中取消接口（CLI 当前未绑定按键） |
 | `Command::ForceShutdown` | Ctrl-C（立即清理，CLI 不走优雅关闭） |

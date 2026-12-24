@@ -26,7 +26,7 @@ use mta_rs_io::{
 };
 
 /// 用户在通知里不理会时，超过这个时间按拒绝处理。
-pub const ASK_TIMEOUT: Duration = Duration::from_secs(120);
+pub const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 
 // 优雅关闭不设后端默认超时：等待上限由发送 [`Command::Shutdown`] 的前端传入，
 // `None` 表示一直等会话按协议收尾。前端负责提供它自己的配置/兜底。
@@ -125,6 +125,7 @@ pub fn spawn(
                     let _ = events.send_blocking(Event::Error { message: msg });
                 }
             }
+            info!("[SVC] 服务已停止，发出 Event::Stopped");
             let _ = events.send_blocking(Event::Stopped);
         })
         .expect("创建接收线程失败")

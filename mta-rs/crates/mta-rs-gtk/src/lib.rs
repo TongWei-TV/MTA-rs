@@ -912,6 +912,7 @@ impl Ui {
                 self.push_service("接收服务未运行", message, true);
             }
             Event::Stopped => {
+                tracing::info!("[UI] 收到 Event::Stopped");
                 self.service_alive.set(false);
                 if self.quitting.get() {
                     self.app.quit();

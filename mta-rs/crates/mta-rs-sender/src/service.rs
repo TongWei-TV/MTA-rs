@@ -418,9 +418,9 @@ async fn run_inner(job: SendJob, events: Sender<Event>, control: &SendControl) -
     }
 
     // 3.5) 接收端接入兜底：写凭据后每 5 秒检查 GO 接口关联数，直到 WSS 开始。
-    //      只关注"设备数由 1→0"这一次掉线：当 checks<12、WSS 未开始、且尚未重发过时，
-    //      重写一次 P2pInfo（改用 p2p_dev_addr）后结束检查；其余情况直接结束检查，
-    //      后续交给服务端会话结果处理。
+    //      checks 达到 12 次且 WSS 仍未开始 → 直接判定接收端超时并返回；
+    //      若出现"设备数由 1→0"这一次掉线且尚未重发过，则重写一次 P2pInfo
+    //      （改用 p2p_dev_addr）后结束检查，后续交给服务端会话结果处理。
     let mut checks: u32 = 0; // 5s 检查次数
     let mut rewrites: u32 = 0; // 已重发凭据次数（上限 1）
     let mut prev_station: usize = 0; // 上一次的 station 数，用于判定 1→0
@@ -454,9 +454,25 @@ async fn run_inner(job: SendJob, events: Sender<Event>, control: &SendControl) -
                 }
             }
             checks += 1;
-            // 循环守卫：次数>=12 或已重发过一次，直接结束检查。
-            if checks >= 12 || rewrites >= 1 {
-                info!("[SEND] 检查达到 12 次或已重发过凭据，结束检查（checks={checks}, rewrites={rewrites}）");
+            // 12 次检查后 WSS 仍未开始：直接判定接收端超时并中止本次传输。
+            if checks >= 12 {
+                if *ws_connected_rx.borrow() {
+                    info!("[SEND] 第 {checks}/12 次检查：WSS 已开始，交给服务端会话结果处理");
+                    break;
+                }
+                warn!("[SEND] 第 {checks}/12 次检查后 WSS 仍未开始，判定接收端超时");
+                server.abort();
+                let reason = "接收端超时：写凭据后 60 秒内未开始 WSS 传输";
+                warn!("[SEND] {reason}（请确认互传 App 处于接收界面）");
+                emit(Event::Failed {
+                    reason: reason.into(),
+                });
+                emit(Event::Finished);
+                return Err(anyhow!("{reason}"));
+            }
+            // 已重发过一次备用凭据：结束检查，交给服务端会话结果处理。
+            if rewrites >= 1 {
+                info!("[SEND] 已重发过凭据，结束检查（checks={checks}, rewrites={rewrites}）");
                 break;
             }
             let station_count = go_station_count().await;

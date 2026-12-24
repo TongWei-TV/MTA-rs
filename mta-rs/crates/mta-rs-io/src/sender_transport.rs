@@ -306,6 +306,7 @@ async fn serve_download(
     stream: &mut TlsStream,
     zip_data: &[u8],
     events: &async_channel::Sender<SenderEvent>,
+    cancel: &Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
     let total = zip_data.len();
     // 与真机发送端一致：chunked + application/octet-stream。
@@ -321,16 +322,33 @@ async fn serve_download(
     info!("[CAP][SEND-ZIP] 打包 ZIP 共 {} 字节，前 512 字节 hexdump:\n{}", total, hexdump(&zip_data[..total.min(512)], 32));
     stream.write_all(header.as_bytes()).await?;
     let mut sent = 0usize;
-    for chunk in zip_data.chunks(8192) {
-        let framing = format!("{:x}\r\n", chunk.len());
-        stream.write_all(framing.as_bytes()).await?;
-        stream.write_all(chunk).await?;
-        stream.write_all(b"\r\n").await?;
+    // 按 TLS 单条记录明文上限 16384B 对齐帧长：帧 = chunk 头 + 正文 + CRLF 正好 16384B，
+    // 每帧只生成 1 条 TLS 记录（无碎片尾记录）。对应总记录数 ~19,351，比 64KB 帧的 ~24,180
+    // 少 20%；同时一次 write_all 写一个完整帧，避免每 8192B 三次 TLS 写。
+    // 手机端 chunked 解码不依赖固定 8192B 帧长，任意合法 chunk 尺寸均可。
+    const BODY_CHUNK: usize = 16376;
+    let mut frame = Vec::with_capacity(BODY_CHUNK + 32);
+    let mut last_report = std::time::Instant::now();
+    for chunk in zip_data.chunks(BODY_CHUNK) {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            info!("[SEND] 下载发送被取消，已发送 {}/{} 字节", sent, total);
+            return Ok(());
+        }
+        frame.clear();
+        use std::io::Write as _;
+        let _ = write!(frame, "{:x}\r\n", chunk.len());
+        frame.extend_from_slice(chunk);
+        frame.extend_from_slice(b"\r\n");
+        stream.write_all(&frame).await?;
         sent += chunk.len();
         let _ = events.try_send(SenderEvent::Progress {
             transferred: sent as u64,
             total: total as u64,
         });
+        if last_report.elapsed() >= std::time::Duration::from_secs(5) {
+            info!("[SEND] ZIP 下载进度 {}/{} 字节 ({:.1}%)", sent, total, sent as f64 * 100.0 / total as f64);
+            last_report = std::time::Instant::now();
+        }
     }
     stream.write_all(b"0\r\n\r\n").await?;
     stream.flush().await?;
@@ -444,13 +462,13 @@ pub async fn run_session_with_cleanup(
         port,
     } = prepared;
     let _ = events.try_send(SenderEvent::Started { port });
-    // WS 任务通过这个通道回报最终结果；监听循环据此结束，而不是傻等 180s。
+    // WS 任务通过这个通道回报最终结果；监听循环据此结束，而不是傻等首连接上限。
     let (done_tx, done_rx) = async_channel::bounded::<SessionOutcome>(4);
-    // 下载任务完成信号：接收端可能收完文件但不回 status，不能死等 180s。
+    // 下载任务完成信号：接收端可能收完文件但不回 status，不能死等 status。
     let (dl_tx, dl_rx) = async_channel::bounded::<()>(1);
     let ws_active = Arc::new(AtomicBool::new(false));
     // 等待首连接的超时：一旦 WS 建立，后续由 handle_ws 自己管理超时和取消。
-    let accept_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+    let accept_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut download_done_at: Option<tokio::time::Instant> = None;
     let final_outcome: Option<SessionOutcome>;
 
@@ -493,9 +511,12 @@ pub async fn run_session_with_cleanup(
             }
             accepted = listener.accept() => {
                 let (tcp, peer) = match accepted {
-                    Ok(v) => {
-                        info!("[SEND] 收到 TCP 连接来自 {}", v.1);
-                        v
+                    Ok((tcp, peer)) => {
+                        // 关闭 Nagle：与接收端 wss.rs 一致，避免小 chunk 头/尾与 delayed ACK
+                        // 相互等待造成吞吐骤降或停顿。
+                        let _ = tcp.set_nodelay(true);
+                        info!("[SEND] 收到 TCP 连接来自 {}", peer);
+                        (tcp, peer)
                     }
                     Err(e) => return Err(e).context("accept 失败"),
                 };
@@ -552,7 +573,7 @@ pub async fn run_session_with_cleanup(
                         ws_active.store(false, std::sync::atomic::Ordering::SeqCst);
                         let _ = done_tx.send(outcome).await;
                     } else if first_line.contains("/download") {
-                        if let Err(e) = serve_download(&mut stream, &zip_data, &events).await {
+                        if let Err(e) = serve_download(&mut stream, &zip_data, &events, &config.cancel).await {
                             warn!("[SEND] 下载失败: {e:#}");
                         } else {
                             let _ = dl_tx.try_send(());
@@ -604,12 +625,11 @@ async fn handle_ws(
         write_text(stream, &raw).await?;
     }
 
-    const REQUEST_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-    const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+    // 仿照手机发送端：sendRequest 发出后 30s 未收到 ACK 即判超时失败。
+    const REQUEST_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     let mut task_id: Option<String> = None;
     let mut request_sent_at: Option<tokio::time::Instant> = None;
     let mut request_acked = false;
-    let mut last_rx = tokio::time::Instant::now();
 
     loop {
         // 兼容未接入 SendControl 的调用方：无清理通道时仍由 WS 任务自行发取消帧；
@@ -632,23 +652,9 @@ async fn handle_ws(
                     let _ = write_text(stream, &raw).await;
                 }
                 let _ = stream.shutdown().await;
-                return Ok(SessionOutcome::Failed(
-                    "等待接收端确认 sendRequest 超时（no response）".into(),
-                ));
+                return Ok(SessionOutcome::Rejected("no response".into()));
             }
         }
-        if request_acked && last_rx.elapsed() >= IDLE_TIMEOUT {
-            if let Some(tid) = task_id.as_deref() {
-                let raw = protocol.make_status(tid, 3, Some("no response"));
-                info!("[CAP][SEND-WS-MSG] 等待 status 超时，本机发出 status: {raw}");
-                let _ = write_text(stream, &raw).await;
-            }
-            let _ = stream.shutdown().await;
-            return Ok(SessionOutcome::Failed(
-                "等待接收端回报传输结果超时（no response）".into(),
-            ));
-        }
-
         let cleanup_select = cleanup_rx.clone();
         let frame = if let Some(rx) = cleanup_select {
             tokio::select! {
@@ -686,7 +692,6 @@ async fn handle_ws(
                 return Ok(SessionOutcome::Failed(format!("读取对端消息失败: {e:#}")));
             }
         };
-        last_rx = tokio::time::Instant::now();
         if opcode == 0x8 {
             let _ = stream.shutdown().await;
             return Ok(SessionOutcome::Failed("对端关闭了传输连接".into()));

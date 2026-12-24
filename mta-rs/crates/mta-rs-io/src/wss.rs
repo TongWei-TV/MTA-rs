@@ -256,7 +256,7 @@ async fn http_get(
     let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
     // ===== [CAP] 采集点：HTTP 下载响应头（含全部字段/未知字段）=====
     info!("[CAP][HTTP-HEAD] 下载响应头(原始):\n{}", head);
-    let mut body = buf[head_end + 4..].to_vec();
+    let body_head = buf[head_end + 4..].to_vec();
 
     let status_line = head.lines().next().unwrap_or("");
     if !status_line.contains(" 200") {
@@ -278,73 +278,161 @@ async fn http_get(
         .map(|n| n as u64)
         .filter(|&n| n > 0)
         .unwrap_or(expected_total);
+    if chunked {
+        // chunked 流没有 content-length、也不保证 connection: close（红米即如此）：
+        // 不能傻等 EOF（对端 WiFi 掉线后 EOF 永远不来 → 阻塞到超时判失败）。
+        // 增量按真实 chunk 边界解码；解到终止块（size==0）即说明数据收齐，
+        // 立即结束读循环。用 chunk 结构解析而非裸搜 "0\r\n\r\n"，避免图片等二进制数据里
+        // 恰好出现该字节序列导致误判、把文件提前截断。
+        let mut decoder = ChunkedDecoder::new();
+        decoder.push(&body_head)?;
+        let mut raw_prefix = body_head.iter().copied().take(512).collect::<Vec<u8>>();
+        loop {
+            if should_cancel() {
+                return Err(anyhow!("用户取消接收"));
+            }
+            let got = tokio::time::timeout(Duration::from_secs(10), s.read(&mut chunk))
+                .await
+                .map_err(|_| anyhow!("下载 body 超时（已收 {} 字节）", decoder.decoded.len()))??;
+            if got == 0 {
+                break;
+            }
+            if raw_prefix.len() < 512 {
+                raw_prefix.extend_from_slice(&chunk[..got.min(512 - raw_prefix.len())]);
+            }
+            decoder.push(&chunk[..got])?;
+            let shown = decoder
+                .decoded
+                .len()
+                .min(if total > 0 { total as usize } else { usize::MAX }) as u64;
+            on_progress(shown, total);
+            if decoder.finished {
+                info!("[CAP][HTTP-BODY] chunked 传输结束（解到终止块），停止读取（不再等 TCP close；数据是否收齐由 fileCount + totalSize 判定）");
+                break;
+            }
+        }
+        let body = decoder.decoded;
+        info!("[CAP][HTTP-BODY] chunked 解码后 {} 字节", body.len());
+        info!(
+            "[CAP][HTTP-BODY] 前 512 字节 hexdump:\n{}",
+            hexdump(&raw_prefix, 32)
+        );
+        return Ok(body);
+    }
+
+    // 非 chunked：读满 content-length（魅族带 content-length + connection: close）。
+    let mut body = body_head;
     loop {
         if should_cancel() {
             return Err(anyhow!("用户取消接收"));
         }
-        let got = tokio::time::timeout(Duration::from_secs(180), s.read(&mut chunk))
+        if let Some(n) = content_len {
+            if body.len() >= n {
+                break;
+            }
+        }
+        let got = tokio::time::timeout(Duration::from_secs(10), s.read(&mut chunk))
             .await
             .map_err(|_| anyhow!("下载 body 超时（已收 {} 字节）", body.len()))??;
         if got == 0 {
-            // EOF：对端正常关闭（魅族带 content-length + connection: close）。
             break;
         }
         body.extend_from_slice(&chunk[..got]);
         let shown = body.len().min(if total > 0 { total as usize } else { usize::MAX }) as u64;
         on_progress(shown, total);
-
-        // chunked 流没有 content-length、也不保证 connection: close（红米即如此）：
-        // 不能傻等 EOF（对端 WiFi 掉线后 EOF 永远不来 → 阻塞到超时判失败）。
-        // 每读一块就按真实 chunk 边界试解码；能解到终止块（size==0）即说明数据收齐，
-        // 立即结束读循环。用完整解码而非裸搜 "0\r\n\r\n"，避免图片等二进制数据里
-        // 恰好出现该字节序列导致误判、把文件提前截断。
-        if chunked && decode_chunked(&body).is_ok() {
-            info!("[CAP][HTTP-BODY] chunked 传输结束（解到终止块），停止读取（不再等 TCP close；数据是否收齐由 fileCount + totalSize 判定）");
-            break;
-        }
     }
-    if !chunked {
-        if let Some(n) = content_len {
-            body.truncate(n);
-        }
+    if let Some(n) = content_len {
+        body.truncate(n);
     }
 
-    info!("[CAP][HTTP-BODY] 下载 body 共 {} 字节（chunked={chunked}）", body.len());
+    info!("[CAP][HTTP-BODY] 下载 body 共 {} 字节（chunked=false）", body.len());
     // ZIP 可能有几 MB，只打印前 512 字节的 hexdump；完整 ZIP 已落盘。
     info!(
         "[CAP][HTTP-BODY] 前 512 字节 hexdump:\n{}",
         hexdump(&body[..body.len().min(512)], 32)
     );
-    if chunked {
-        let decoded = decode_chunked(&body)?;
-        info!("[CAP][HTTP-BODY] chunked 解码后 {} 字节", decoded.len());
-        Ok(decoded)
-    } else {
-        Ok(body)
-    }
+    Ok(body)
 }
 
-fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let line_end = data
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or_else(|| anyhow!("chunk 头不完整"))?;
-        let line = String::from_utf8_lossy(&data[..line_end]).to_string();
-        let size_str = line.split(';').next().unwrap_or("0").trim();
-        let size = usize::from_str_radix(size_str, 16).map_err(|_| anyhow!("chunk 长度非法"))?;
-        data = &data[line_end + 2..];
-        if size == 0 {
-            break;
+/// HTTP chunked 增量解码器：跨 `push` 保留未完成的 chunk 头/数据/尾 CRLF，
+/// 每字节只处理一次，总复杂度 O(n)（原先每收 8KB 从头全量解码为 O(n²)）。
+struct ChunkedDecoder {
+    /// 待解析的 chunk 头（最多 64KB，防止畸形响应无限缓冲）
+    head: Vec<u8>,
+    /// 当前 chunk 还需读取的数据字节数
+    remaining: usize,
+    /// 当前 chunk 数据读完后还需跳过的 CRLF 字节数（0 / 1 / 2）
+    trailer_crlf: u8,
+    /// 已解码输出
+    decoded: Vec<u8>,
+    /// 已解到终止块
+    finished: bool,
+}
+
+impl ChunkedDecoder {
+    fn new() -> Self {
+        Self {
+            head: Vec::new(),
+            remaining: 0,
+            trailer_crlf: 0,
+            decoded: Vec::new(),
+            finished: false,
         }
-        if data.len() < size + 2 {
-            return Err(anyhow!("chunk 数据不完整"));
-        }
-        out.extend_from_slice(&data[..size]);
-        data = &data[size + 2..];
     }
-    Ok(out)
+
+    fn push(&mut self, data: &[u8]) -> Result<()> {
+        let mut pos = 0;
+        while pos < data.len() && !self.finished {
+            if self.remaining > 0 {
+                let take = self.remaining.min(data.len() - pos);
+                self.decoded.extend_from_slice(&data[pos..pos + take]);
+                self.remaining -= take;
+                pos += take;
+                continue;
+            }
+            if self.trailer_crlf > 0 {
+                // 跳过 chunk 数据后的 CRLF；不严格校验以便兼容轻微畸形响应。
+                let take = (self.trailer_crlf as usize).min(data.len() - pos);
+                self.trailer_crlf -= take as u8;
+                pos += take;
+                continue;
+            }
+            // 只在 `head` 中按 CRLF 解析 chunk 头：从 `data` 逐字节补进 `head`，
+            // 一旦 head 以 CRLF 结尾就解析并清空；未凑齐的残余留给下次 push。
+            // 这样即使 CRLF 被 TCP 读边界切断，也不会把 chunk 数据误当头。
+            loop {
+                if self.head.ends_with(b"\r\n") {
+                    let hlen = self.head.len();
+                    let line = String::from_utf8_lossy(&self.head[..hlen - 2]).to_string();
+                    self.head.clear();
+                    self.apply_head(&line)?;
+                    break;
+                }
+                if pos >= data.len() {
+                    break;
+                }
+                self.head.push(data[pos]);
+                pos += 1;
+                if self.head.len() > 65536 {
+                    return Err(anyhow!("chunk 头过大"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_head(&mut self, line: &str) -> Result<()> {
+        let size_str = line.split(';').next().unwrap_or("0").trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| anyhow!("chunk 长度非法: {line:?}"))?;
+        if size == 0 {
+            self.finished = true;
+        } else {
+            self.remaining = size;
+            self.trailer_crlf = 2;
+        }
+        Ok(())
+    }
 }
 
 fn save_and_unzip(
@@ -544,7 +632,7 @@ pub async fn run_session(
     let _wss_active = ctl.enter_wss();
 
     let result = loop {
-        let raw = match tokio::time::timeout(Duration::from_secs(120), ws.recv_text()).await {
+        let raw = match tokio::time::timeout(Duration::from_secs(60), ws.recv_text()).await {
             Ok(Ok(Some(t))) => t,
             Ok(Ok(None)) => break Ok(()),
             Ok(Err(e)) => break Err(e),
