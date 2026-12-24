@@ -469,6 +469,8 @@ pub async fn run_session_with_cleanup(
     let ws_active = Arc::new(AtomicBool::new(false));
     // 等待首连接的超时：一旦 WS 建立，后续由 handle_ws 自己管理超时和取消。
     let accept_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    // 接收端是否已发起 GET /download（下载真正开始）：handle_ws 据此判定 30s 超时。
+    let download_started = Arc::new(AtomicBool::new(false));
     let mut download_done_at: Option<tokio::time::Instant> = None;
     let final_outcome: Option<SessionOutcome>;
 
@@ -529,6 +531,7 @@ pub async fn run_session_with_cleanup(
                 let ws_active = ws_active.clone();
                 let ws_connected = ws_connected.clone();
                 let ws_cleanup = ws_cleanup.clone();
+                let download_started = download_started.clone();
                 tokio::spawn(async move {
                     let mut stream = match acceptor.accept(tcp).await {
                         Ok(s) => s,
@@ -561,6 +564,7 @@ pub async fn run_session_with_cleanup(
                             &config,
                             &events,
                             ws_cleanup,
+                            download_started,
                         )
                         .await
                         {
@@ -573,6 +577,8 @@ pub async fn run_session_with_cleanup(
                         ws_active.store(false, std::sync::atomic::Ordering::SeqCst);
                         let _ = done_tx.send(outcome).await;
                     } else if first_line.contains("/download") {
+                        download_started.store(true, std::sync::atomic::Ordering::SeqCst);
+                        info!("[SEND] 接收端已发起下载（GET /download），30s 超时解除");
                         if let Err(e) = serve_download(&mut stream, &zip_data, &events, &config.cancel).await {
                             warn!("[SEND] 下载失败: {e:#}");
                         } else {
@@ -614,6 +620,7 @@ async fn handle_ws(
     config: &SenderConfig,
     events: &async_channel::Sender<SenderEvent>,
     mut cleanup_rx: Option<WsCleanupReceiver>,
+    download_started: Arc<AtomicBool>,
 ) -> Result<SessionOutcome> {
     ws_handshake(stream, request).await?;
     let _cleanup_active = cleanup_rx.as_ref().map(|c| c.activate());
@@ -625,11 +632,11 @@ async fn handle_ws(
         write_text(stream, &raw).await?;
     }
 
-    // 仿照手机发送端：sendRequest 发出后 30s 未收到 ACK 即判超时失败。
-    const REQUEST_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    // 接收端并非 ACK sendRequest 就表示已确认下载：真正开始下载是发 GET /download。
+    // 因此以 sendRequest 发出后 30s 内是否开始下载作为「对方无响应」的判定条件。
+    const DOWNLOAD_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     let mut task_id: Option<String> = None;
     let mut request_sent_at: Option<tokio::time::Instant> = None;
-    let mut request_acked = false;
 
     loop {
         // 兼容未接入 SendControl 的调用方：无清理通道时仍由 WS 任务自行发取消帧；
@@ -645,10 +652,12 @@ async fn handle_ws(
         }
 
         if let Some(sent) = request_sent_at {
-            if !request_acked && sent.elapsed() >= REQUEST_ACK_TIMEOUT {
+            if !download_started.load(Ordering::SeqCst)
+                && sent.elapsed() >= DOWNLOAD_START_TIMEOUT
+            {
                 if let Some(tid) = task_id.as_deref() {
                     let raw = protocol.make_status(tid, 3, Some("no response"));
-                    info!("[CAP][SEND-WS-MSG] sendRequest 等待超时，本机发出 status: {raw}");
+                    info!("[CAP][SEND-WS-MSG] 30s 内未开始下载，本机发出 status: {raw}");
                     let _ = write_text(stream, &raw).await;
                 }
                 let _ = stream.shutdown().await;
@@ -746,9 +755,7 @@ async fn handle_ws(
                 let _ = events.try_send(SenderEvent::RequestSent);
             }
             Step::WaitForDownload => {
-                request_acked = true;
-                request_sent_at = None;
-                info!("[SEND] sendRequest 已 ACK，等待接收端下载");
+                info!("[SEND] sendRequest 已 ACK，等待接收端开始下载（30s 内未开始则判对方无响应）");
             }
             Step::AckUnknown { id, name } => {
                 let ack = protocol.ack_for(id, &name);

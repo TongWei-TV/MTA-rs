@@ -528,7 +528,7 @@ impl SendPanel {
 
 impl PanelState {
     /// 是否处于一次发送任务的生命周期内（从选中设备到点「刷新」重置）。
-    /// 期间列表只更新副标题、不重建，避免销毁行内进度控件。
+    /// 期间列表走增量更新（只追加新行、不移除消失行），避免销毁行内进度控件。
     fn busy(&self) -> bool {
         self.cancel.borrow().is_some()
     }
@@ -712,16 +712,25 @@ impl PanelState {
     /// 把一轮扫描的结果渲染到列表。
     ///
     /// 关键：有发送任务进行中时**不重建列表**（否则行内进度控件会被销毁），
-    /// 只更新每行的 RSSI 副标题；已结束的任务则允许正常重建。
+    /// 改为增量同步——只更新已有行副标题、追加新发现设备，消失的设备与发现阶段
+    /// 一样不移除（列表累积式）；已结束的任务则允许正常重建。
     fn update_list(&self, found: &[FoundDevice]) {
         tracing::info!("[SEND-PANEL] 列表更新: {} 台设备", found.len());
         *self.devices.borrow_mut() = found.to_vec();
 
         if self.busy() {
-            // 发送中：只刷新已有行的信号强度，不重建列表（否则行内进度控件会被销毁）。
+            // 发送中：不整体重建列表（否则行内进度控件会被销毁），改为增量同步：
+            // 已有行只更新副标题，新发现设备追加行；消失设备不移除（与发现阶段一致）。
+            let mut current: HashMap<String, glib::WeakRef<adw::ActionRow>> =
+                self.list_rows.borrow().clone();
             for d in found {
-                if let Some(row) = self.list_rows_get(&d.address) {
+                if let Some(row) = current.get(&d.address).and_then(|w| w.upgrade()) {
                     row.set_subtitle(&device_detail(d));
+                } else {
+                    self.add_device_row(d);
+                    if let Some(weak) = self.list_rows.borrow().get(&d.address).cloned() {
+                        current.insert(d.address.clone(), weak);
+                    }
                 }
             }
             return;
@@ -743,50 +752,55 @@ impl PanelState {
         self.send_status_label.set_label("等待选择设备");
 
         for d in found {
-            let row = adw::ActionRow::new();
-            // 设备信息三行：设备名称（title）、MAC 地址、厂商 + 信号。
-            row.set_title(&d.name);
-            row.set_subtitle(&device_detail(d));
-            row.set_subtitle_lines(2);
-            row.add_prefix(&brand_image(d.brand));
-            // 固定宽度后缀容器：未选中态内容只有箭头（右对齐，左侧留白），
-            // 发送/终态替换为状态文字+进度环，容器宽度不变 → 左侧标题可用宽度恒定。
-            let suffix_box = gtk::Box::builder()
-                .orientation(gtk::Orientation::Horizontal)
-                .halign(gtk::Align::End)
-                .spacing(8)
-                .build();
-            suffix_box.set_size_request(SUFFIX_WIDTH, -1);
-            // 两个固定槽：状态文字槽（发送时才填）+ 48px 图标槽。
-            // 箭头与进度环都放在 icon_slot 里居中，中心点完全重合。
-            let status_slot = gtk::Box::builder()
-                .orientation(gtk::Orientation::Horizontal)
-                .halign(gtk::Align::Center)
-                .build();
-            status_slot.set_size_request(STATUS_SLOT_WIDTH, -1);
-            let icon_slot = gtk::Box::builder()
-                .orientation(gtk::Orientation::Horizontal)
-                .halign(gtk::Align::Center)
-                .build();
-            icon_slot.set_size_request(ICON_SLOT_WIDTH, -1);
-            let arrow = next_arrow_image();
-            icon_slot.append(&arrow);
-            suffix_box.append(&status_slot);
-            suffix_box.append(&icon_slot);
-            row.add_suffix(&suffix_box);
-            row.set_activatable(true);
-
-            let s = self.clone();
-            let device = d.clone();
-            row.connect_activated(move |_| s.select_device(&device));
-            self.list.add(&row);
-            self.list_rows_insert(&d.address, row.downgrade());
-            self.arrows.borrow_mut().insert(d.address.clone(), arrow);
-            self.suffix_boxes.borrow_mut().insert(
-                d.address.clone(),
-                RowSuffix { status_slot, icon_slot },
-            );
+            self.add_device_row(d);
         }
+    }
+
+    /// 构造一行设备并注册到列表与各索引 map（非发送中整体重建、发送中增量追加共用）。
+    fn add_device_row(&self, d: &FoundDevice) {
+        let row = adw::ActionRow::new();
+        // 设备信息三行：设备名称（title）、MAC 地址、厂商 + 信号。
+        row.set_title(&d.name);
+        row.set_subtitle(&device_detail(d));
+        row.set_subtitle_lines(2);
+        row.add_prefix(&brand_image(d.brand));
+        // 固定宽度后缀容器：未选中态内容只有箭头（右对齐，左侧留白），
+        // 发送/终态替换为状态文字+进度环，容器宽度不变 → 左侧标题可用宽度恒定。
+        let suffix_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .halign(gtk::Align::End)
+            .spacing(8)
+            .build();
+        suffix_box.set_size_request(SUFFIX_WIDTH, -1);
+        // 两个固定槽：状态文字槽（发送时才填）+ 48px 图标槽。
+        // 箭头与进度环都放在 icon_slot 里居中，中心点完全重合。
+        let status_slot = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .halign(gtk::Align::Center)
+            .build();
+        status_slot.set_size_request(STATUS_SLOT_WIDTH, -1);
+        let icon_slot = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .halign(gtk::Align::Center)
+            .build();
+        icon_slot.set_size_request(ICON_SLOT_WIDTH, -1);
+        let arrow = next_arrow_image();
+        icon_slot.append(&arrow);
+        suffix_box.append(&status_slot);
+        suffix_box.append(&icon_slot);
+        row.add_suffix(&suffix_box);
+        row.set_activatable(true);
+
+        let s = self.clone();
+        let device = d.clone();
+        row.connect_activated(move |_| s.select_device(&device));
+        self.list.add(&row);
+        self.list_rows_insert(&d.address, row.downgrade());
+        self.arrows.borrow_mut().insert(d.address.clone(), arrow);
+        self.suffix_boxes.borrow_mut().insert(
+            d.address.clone(),
+            RowSuffix { status_slot, icon_slot },
+        );
     }
 
     /// 当前发送任务开始时，往被选中行追加状态文字 + 环形进度覆盖层。
