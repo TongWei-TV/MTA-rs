@@ -61,8 +61,7 @@ dsh-plugin-rtw88-p2p/
 # 本机测试/调试脚本（集中在 dev-tools/，本地保留，不入库）
 /dev-tools/
 
-# ---- 本地协作/待办/变更记录（非项目成果，不入库）----
-/TODO.md
+# ---- 本地协作/变更记录（非项目成果，不入库）----
 /CHANGELOG.md
 /AGENTS.md
 /发布说明-*.md
