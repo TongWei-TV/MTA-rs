@@ -25,6 +25,8 @@ use crate::{notify, SendStatus, TerminalKind, Ui};
 /// 设备行图标边长（px），与进度环可见外径一致。GtkPicture 的自然尺寸等于
 /// pixbuf 尺寸，set_size_request 只是最小值，必须先缩放 pixbuf 才不会按原图渲染。
 const BRAND_ICON_SIZE: i32 = 44;
+/// SVG 渲染倍率：按 2× 分辨率矢量渲染再缩至 44px，兼顾 HiDPI 与边缘平滑。
+const BRAND_ICON_SCALE: i32 = 2;
 /// 进度环 DrawingArea 内容边长：可见外径 = 内容边长 − 线宽 = 44，与图标一致。
 const RING_CONTENT_SIZE: i32 = 48;
 /// 右侧 symbolic 图标统一像素尺寸（箭头/取消/终态 ✔✘）。
@@ -47,16 +49,29 @@ struct RowSuffix {
 
 /// 按品牌 ID 返回品牌图标控件（图标文件名来自运行时资源 brands.json）。
 ///
+/// 支持 PNG 与 SVG：GdkPixbuf 通过 gdk-pixbuf 的 svg loader 渲染 SVG，
+/// 因此两者统一走 `Pixbuf::from_file_at_size`，一次性按分辨率矢量渲染后
+/// 再缩放到 BRAND_ICON_SIZE，避免位图放大模糊。
+///
 /// 用 GtkPicture 而不是 GtkImage：AdwActionRow 的 prefix 会用 CSS
 /// `-gtk-icon-size` 把 GtkImage 压到 16px，pixbuf 缩放/CSS min-width 都无效。
 /// GtkPicture 不受该约束，但自然尺寸 = pixbuf 尺寸，故先把 pixbuf 缩到
 /// BRAND_ICON_SIZE，再 set_size_request 固定，确保渲染为 44×44。
 fn brand_image(brand: Option<u8>) -> gtk::Widget {
     use mta_rs_core::brand::brand_icon_file;
-    let file = brand.map(brand_icon_file).unwrap_or_else(|| "device_default.png".to_string());
+    let file = brand
+        .map(brand_icon_file)
+        .unwrap_or_else(|| "device_default.svg".to_string());
     // 图标文件来自运行时资源目录，不再 include_bytes! 编进二进制。
     let path = mta_rs_core::resources::resource(&format!("icons/brands/{file}"));
-    match gdk_pixbuf::Pixbuf::from_file(&path) {
+    // 先按目标尺寸渲染（SVG 可矢量缩放，PNG 亦无损降采样），再兜底缩放一次。
+    let pixbuf = gdk_pixbuf::Pixbuf::from_file_at_size(
+        &path,
+        BRAND_ICON_SIZE * BRAND_ICON_SCALE,
+        BRAND_ICON_SIZE * BRAND_ICON_SCALE,
+    )
+    .or_else(|_| gdk_pixbuf::Pixbuf::from_file(&path));
+    match pixbuf {
         Ok(pixbuf) => {
             let scaled = pixbuf
                 .scale_simple(BRAND_ICON_SIZE, BRAND_ICON_SIZE, gdk_pixbuf::InterpType::Bilinear)

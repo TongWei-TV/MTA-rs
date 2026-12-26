@@ -64,7 +64,7 @@ DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/mta-rs"
 rm -f "$DATA_DIR/brands.json"
 rm -f "$DATA_DIR/icons/tray-normal-22.argb" "$DATA_DIR/icons/tray-normal-48.argb" \
       "$DATA_DIR/icons/tray-offline-22.argb" "$DATA_DIR/icons/tray-offline-48.argb"
-rm -f "$DATA_DIR/icons/brands/"*.png
+rm -f "$DATA_DIR/icons/brands/"*.png "$DATA_DIR/icons/brands/"*.svg
 rmdir "$DATA_DIR/icons/brands" "$DATA_DIR/icons" "$DATA_DIR" 2>/dev/null || true
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -q -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true

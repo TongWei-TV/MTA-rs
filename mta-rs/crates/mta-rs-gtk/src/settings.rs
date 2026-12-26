@@ -190,10 +190,14 @@ pub fn present(ui: &Rc<Ui>) {
     }
     group.add(&autostart);
 
-    // 日志级别：即时生效，无需重启。写入 ~/mta-rs.log（本地时区时间戳）。
+    // 日志级别：即时生效，无需重启。写入 XDG 状态目录（本地时区时间戳）。
     let log_row = adw::ComboRow::new();
     log_row.set_title("日志级别");
-    log_row.set_subtitle("控制写入 ~/mta-rs.log 的详细程度；调试用 debug，平时 info 即可");
+    let log_path = crate::logging::log_file_path();
+    log_row.set_subtitle(&format!(
+        "控制写入 {} 的详细程度；调试用 debug，平时 info 即可",
+        log_path.display()
+    ));
     let log_strings = gtk::StringList::new(&[]);
     for level in LogLevel::ALL {
         log_strings.append(level.label());

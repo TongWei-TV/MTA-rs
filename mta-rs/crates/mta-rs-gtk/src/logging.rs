@@ -6,6 +6,8 @@
 //! - 级别过滤通过 `tracing_subscriber::reload::Layer` 包住 `EnvFilter`，
 //!   设置窗口里切换日志级别时无需重启应用即可生效。
 //! - 默认级别取 `Config.log_level`（配置持久化），`RUST_LOG` 环境变量优先。
+//! - 日志文件默认写入 `${XDG_STATE_HOME:-$HOME/.local/state}/mta-rs/mta-rs.log`，
+//!   自动创建父目录；`MTA_LOG_FILE` 可覆盖。
 
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -91,20 +93,57 @@ impl io::Write for TeeWriter {
     }
 }
 
+/// 默认日志文件路径：`${XDG_STATE_HOME:-$HOME/.local/state}/mta-rs/mta-rs.log`。
+/// 可用 `MTA_LOG_FILE` 环境变量覆盖（绝对路径或相对当前目录）。
+pub fn log_file_path() -> std::path::PathBuf {
+    if let Ok(path) = std::env::var("MTA_LOG_FILE") {
+        if !path.is_empty() {
+            return std::path::PathBuf::from(path);
+        }
+    }
+    let state_dir = std::env::var("XDG_STATE_HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".local/state"))
+        });
+    match state_dir {
+        Some(dir) => dir.join("mta-rs/mta-rs.log"),
+        None => std::path::PathBuf::from("mta-rs.log"),
+    }
+}
+
+/// 创建日志文件（含父目录）；失败时仅写 stderr，不影响启动。
+fn open_log_file(path: &std::path::Path) -> Option<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("[LOG] 创建日志目录 {} 失败: {e}", parent.display());
+                return None;
+            }
+        }
+    }
+    match std::fs::File::create(path) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            eprintln!("[LOG] 打开日志文件 {} 失败: {e}", path.display());
+            None
+        }
+    }
+}
+
 /// 初始化 tracing；返回可切换级别的句柄（重复初始化返回哑句柄）。
 pub fn init(level: LogLevel) -> LogHandle {
     // `RUST_LOG` 优先，便于命令行临时抓详细日志。
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(level.as_filter()));
 
-    let log_path = std::env::var("MTA_LOG_FILE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::env::var("HOME")
-                .map(|h| std::path::PathBuf::from(h).join("mta-rs.log"))
-                .unwrap_or_else(|_| std::path::PathBuf::from("mta-rs.log"))
-        });
-    let file = Arc::new(Mutex::new(std::fs::File::create(&log_path).ok()));
+    let log_path = log_file_path();
+    let file = Arc::new(Mutex::new(open_log_file(&log_path)));
 
     let (filter_layer, handle) = reload::Layer::<_, Registry>::new(filter);
     let fmt_layer = tracing_subscriber::fmt::layer()

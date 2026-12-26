@@ -10,7 +10,7 @@ Files: docs/*
 Copyright: 2026 TongWei-TV <1639393308@qq.com>
 License: CC-BY-4.0
 
-Files: mta-rs/resources/icons/brands/device_*.png
+Files: mta-rs/resources/icons/brands/device_*.png mta-rs/resources/icons/brands/device_*.svg
 Copyright: Respective device manufacturers (Xiaomi, Redmi, OPPO, realme, vivo, OnePlus, Samsung, Meizu, etc.)
 License: third-party-assets
 Comment: Extracted from the Meizu Share (com.meizu.share 6.1.14) APK;

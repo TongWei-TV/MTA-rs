@@ -42,7 +42,7 @@ install -m644 resources/brands.json "$DATA_DIR/brands.json"
 install -m644 resources/icons/tray-normal-22.argb resources/icons/tray-normal-48.argb \
     resources/icons/tray-offline-22.argb resources/icons/tray-offline-48.argb \
     "$DATA_DIR/icons/"
-install -m644 resources/icons/brands/*.png "$DATA_DIR/icons/brands/"
+install -m644 resources/icons/brands/* "$DATA_DIR/icons/brands/"
 
 echo "GTK 前端已安装：$BIN"
 echo "运行时资源：$DATA_DIR（brands.json / 品牌图标 / 托盘图标，可自定义覆盖）"

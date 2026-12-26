@@ -60,9 +60,9 @@ sh uninstall.sh         # 卸载清理
 ```sh
 cd mta-rs
 sh package-deb.sh
-# mta-rs-common_0.1.1_amd64.deb  共用资源 + 双 root helper + systemd/D-Bus/polkit 配置
-# mta-rs-cli_0.1.1_amd64.deb     CLI 前端（Depends: mta-rs-common）
-# mta-rs-gtk_0.1.1_amd64.deb     GTK4 前端（Depends: mta-rs-common）
+# mta-rs-common_0.1.2_amd64.deb  共用资源 + 双 root helper + systemd/D-Bus/polkit 配置
+# mta-rs-cli_0.1.2_amd64.deb     CLI 前端（Depends: mta-rs-common）
+# mta-rs-gtk_0.1.2_amd64.deb     GTK4 前端（Depends: mta-rs-common）
 ```
 
 ## 使用

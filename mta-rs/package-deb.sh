@@ -1,8 +1,8 @@
 #!/bin/sh
 # 从当前源码树构建 mta-rs 三个平级 .deb（不需要 root，产物写到工作区）：
-#   mta-rs-common_0.1.1_amd64.deb  共用资源 + 两个 root helper
-#   mta-rs-cli_0.1.1_amd64.deb     CLI 前端（Depends: mta-rs-common）
-#   mta-rs-gtk_0.1.1_amd64.deb     GTK4 前端（Depends: mta-rs-common）
+#   mta-rs-common_0.1.2_amd64.deb  共用资源 + 两个 root helper
+#   mta-rs-cli_0.1.2_amd64.deb     CLI 前端（Depends: mta-rs-common）
+#   mta-rs-gtk_0.1.2_amd64.deb     GTK4 前端（Depends: mta-rs-common）
 set -eu
 cd "$(dirname "$0")"
 ROOT=$(cd .. && pwd)
@@ -13,10 +13,12 @@ fi
 # 默认在线拉依赖；本机离线缓存可用时可通过 CARGO_NET_OFFLINE=true 离线构建
 cargo build --release --workspace
 
-VERSION=0.1.1
+VERSION=0.1.2
 ARCH=amd64
 PKGDIR="$ROOT/pkg"
 mkdir -p "$PKGDIR"
+# 清空上次构建的暂存目录，避免残留的旧维护脚本（如已废弃的 postrm）被打进新包
+rm -rf "$PKGDIR/common" "$PKGDIR/cli" "$PKGDIR/gtk"
 
 # 渲染三个二进制包的 control，生成各包精确的 ${shlibs:Depends}。
 # dpkg-shlibdeps 要求 ./debian/control 是含 Source 段的源码 control；
@@ -40,7 +42,7 @@ install -m755 target/release/mta-rs-bt-helper "$COMMON/usr/bin/"
 install -m755 target/release/mta-rs-p2p-helper "$COMMON/usr/bin/"
 install -m644 resources/brands.json "$COMMON/usr/share/mta-rs/"
 install -m644 resources/icons/tray-*.argb "$COMMON/usr/share/mta-rs/icons/"
-install -m644 resources/icons/brands/*.png "$COMMON/usr/share/mta-rs/icons/brands/"
+install -m644 resources/icons/brands/* "$COMMON/usr/share/mta-rs/icons/brands/"
 
 sed "s|@BIN@|/usr/bin/mta-rs-bt-helper|g" \
     crates/mta-rs-bt-helper/data/mta-rs-bt-helper.service \

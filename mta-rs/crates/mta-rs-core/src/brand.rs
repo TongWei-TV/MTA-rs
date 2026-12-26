@@ -98,11 +98,11 @@ pub fn brand_name(brand: u8) -> String {
         .unwrap_or_else(|| "未知".to_string())
 }
 
-/// 品牌 ID → 图标文件名（未知段返回 device_default.png）。
+/// 品牌 ID → 图标文件名（未知段返回 device_default.svg）。
 pub fn brand_icon_file(brand: u8) -> String {
     find_brand(brand)
         .map(|e| e.icon.clone())
-        .unwrap_or_else(|| "device_default.png".to_string())
+        .unwrap_or_else(|| "device_default.svg".to_string())
 }
 
 /// 可选品牌清单（adv_brand 交互列表 / GUI 下拉）：(写回值, 显示名)。
@@ -199,9 +199,9 @@ mod tests {
 
     #[test]
     fn brand_icon_from_json() {
-        assert_eq!(brand_icon_file(30), "device_xiaomi.png");
-        assert_eq!(brand_icon_file(31), "device_redmi.png");
-        assert_eq!(brand_icon_file(0), "device_default.png");
+        assert_eq!(brand_icon_file(30), "device_xiaomi.svg");
+        assert_eq!(brand_icon_file(31), "device_redmi.svg");
+        assert_eq!(brand_icon_file(0), "device_default.svg");
     }
 
     #[test]

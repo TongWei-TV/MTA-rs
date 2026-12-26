@@ -43,9 +43,7 @@ DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/mta-rs"
 echo ">> 安装运行时资源到 $DATA_DIR"
 mkdir -p "$DATA_DIR/icons/brands"
 install -m644 resources/brands.json "$DATA_DIR/brands.json"
-for f in resources/icons/brands/*.png; do
-    [ -e "$f" ] && install -m644 "$f" "$DATA_DIR/icons/brands/"
-done
+install -m644 resources/icons/brands/* "$DATA_DIR/icons/brands/"
 
 echo "已安装：$BIN"
 echo "运行时资源：$DATA_DIR（brands.json，可自定义覆盖）"
