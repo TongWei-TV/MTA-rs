@@ -1,5 +1,6 @@
 //! mta-rs-gtk：MTA 互传 GTK4 前端（接收通知 + 托盘 + 发送面板）。
 
+pub mod brand_icons;
 pub mod config;
 pub mod gnome_rfkill;
 pub mod logging;

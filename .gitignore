@@ -3,6 +3,15 @@ mta-rs/target/
 /target/
 *.rs.bk
 
+# ---- 本机用户安装与 Debian 打包产物（不入库）----
+/*.deb
+/mta-rs/install-user.sh
+/mta-rs/install-gtk.sh
+/mta-rs/uninstall.sh
+/mta-rs/debian/
+/mta-rs/pkg/
+/pkg/
+
 # ---- 本地工具链与 sysroot（体积大，且是环境相关）----
 .cargo/
 .rustup/

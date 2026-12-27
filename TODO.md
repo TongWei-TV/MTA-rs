@@ -163,9 +163,9 @@ cd ~/DSH-Tauri/MTA-LINUX/mtapy-rs && ./install-user.sh
 - 以下为历史方案记录，均已放弃/不执行：
 
 ### 旧方案（已放弃）
-- [ ] ~~把主服务门槛放宽到小米私有族（`0xfdaa`/`00009955`/`0000ffff`）~~ **已废弃**：`0xfdaa` 是私有 GATT 服务 UUID 且随机型变化，硬编码成发现门槛是垃圾方法（误判 + 不稳定）。`MTA_ADV_SERVICE_UUID=0xfdaa` 仅作过诊断验证，不作为修复方向。
-- [ ] **manufacturerData `0x038F` 辅助发现：用户决策——暂不引入项目**。属小米私有协议、与 MTA 不兼容，引入即"垃圾方法"，避免。仅在诊断时可参考匿名 mfg=911 包判断红米是否在附近。
-- [ ] **品牌帧无需改**：`00001b1e` 已被 `brand_from_uuid_str` 解析出 brand=30，项目 `brand_to_type` 映射显示为"小米"（非"Redmi"，映射表所致），不影响发现。
+- [x] ~~把主服务门槛放宽到小米私有族（`0xfdaa`/`00009955`/`0000ffff`）~~ **已废弃**：`0xfdaa` 是私有 GATT 服务 UUID 且随机型变化，硬编码成发现门槛是垃圾方法（误判 + 不稳定）。`MTA_ADV_SERVICE_UUID=0xfdaa` 仅作过诊断验证，不作为修复方向。
+- [x] **manufacturerData `0x038F` 辅助发现：用户决策——暂不引入项目**。属小米私有协议、与 MTA 不兼容，引入即"垃圾方法"，避免。仅在诊断时可参考匿名 mfg=911 包判断红米是否在附近。
+- [x] **品牌帧无需改**：`00001b1e` 已被 `brand_from_uuid_str` 解析出 brand=30，项目 `brand_to_type` 映射显示为"小米"（非"Redmi"，映射表所致），不影响发现。
 
 ### 边界
 - 抓包用 `capture_adv.py`（BlueZ D-Bus，免 root），原始日志见 `mtapy-rs/adv_capture2.log`，可复现。
@@ -351,12 +351,12 @@ cd ~/DSH-Tauri/MTA-LINUX/mtapy-rs && ./install-user.sh
   - 红米当前在 Paired 表（`FC:D9:08:90:93:4A`），已有绑定可能直接用旧 LTK，导致 `Pairable=false` 对它无效 → 必须先删绑定。
 - 注意：`ensure_connectable()` 在广播注册/重试时会把 `Pairable` 设回 true（`advertising.rs:357`、`service.rs:182/376`）。**必须在接收服务已启动、状态稳定后再改 off**，且改完立刻测，中途别触发广播重试。
 - 步骤（不做任何代码改动，纯 `bluetoothctl` A/B）：
-  1. [ ] 确认接收服务在跑、日志在写：`tail -f ~/mta-linux.log`；确认 `bluetoothctl show | grep -i pairable` = yes。
-  2. [ ] 删红米旧绑定：`bluetoothctl remove FC:D9:08:90:93:4A`（输出 `Device has been removed` 即成功）；`bluetoothctl devices Paired` 确认不在列。
-  3. [ ] 基线（Pairable=true）：让红米向本机发 1 个小文件，记日志里 GATT 读写与配对相关行（预期：出现 `[CAP][BLUEZ-AGENT] RequestAuthorization` 或手机端弹配对）。
-  4. [ ] 关闭：`bluetoothctl pairable off` → `bluetoothctl show | grep -i pairable` 确认 no。
-  5. [ ] 实验：让红米再发 1 个小文件，记录手机端提示 + `~/mta-linux.log` 对应时段。
-  6. [ ] 对照魅族：同样 `Pairable=false` 下让魅族21发 1 个小文件（预期不受影响）。
+  1. [x] 确认接收服务在跑、日志在写：`tail -f ~/mta-linux.log`；确认 `bluetoothctl show | grep -i pairable` = yes。
+  2. [x] 删红米旧绑定：`bluetoothctl remove FC:D9:08:90:93:4A`（输出 `Device has been removed` 即成功）；`bluetoothctl devices Paired` 确认不在列。
+  3. [x] 基线（Pairable=true）：让红米向本机发 1 个小文件，记日志里 GATT 读写与配对相关行（预期：出现 `[CAP][BLUEZ-AGENT] RequestAuthorization` 或手机端弹配对）。
+  4. [x] 关闭：`bluetoothctl pairable off` → `bluetoothctl show | grep -i pairable` 确认 no。
+  5. [x] 实验：让红米再发 1 个小文件，记录手机端提示 + `~/mta-linux.log` 对应时段。
+  6. [x] 对照魅族：同样 `Pairable=false` 下让魅族21发 1 个小文件（预期不受影响）。
 - 判据：
   - 红米实验出现 `[CAP][GATT-READ][CHAR_STATUS]` + `[CAP][GATT-WRITE][CHAR_P2P]` 且文件落盘 → **假设成立**，可考虑删 `ensure_connectable()` 里的 `Pairable=true`，自动 Agent 一并评估去留。
   - 红米只反复弹配对 / 无 GATT 读写 / 文件不发 → **假设不成立**，`Pairable=true` + 自动 Agent 必须保留，恢复原状。

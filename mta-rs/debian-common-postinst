@@ -18,4 +18,7 @@ if [ -d /run/systemd/system ]; then
     systemctl restart mta-rs-p2p-helper.service mta-rs-bt-helper.service || true
 fi
 
+# common 包不创建用户资源根，也不部署 brands.json 到用户目录；
+# 系统品牌清单固定在 /usr/share/mta-rs/brands.json，用户覆盖放 ~/.config/mta-rs/brands.json。
+
 exit 0

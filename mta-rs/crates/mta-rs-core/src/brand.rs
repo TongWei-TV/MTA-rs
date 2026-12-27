@@ -12,6 +12,7 @@
 //!
 //! 品牌清单与识别规则全部来自运行时 JSON：`resources/brands.json`（见 [`crate::resources`]），
 //! 可被 `~/.config/mta-rs/brands.json` 覆盖。新增品牌只需改 JSON，无需改代码/重编译。
+//! 品牌图标映射与 PNG 资源由 GTK 前端单独携带，不在此清单内。
 //!
 //! 查找规则：先按各条目的 `ids` 精确匹配（如 31 → Redmi），未命中再按 `ranges` 段匹配。
 
@@ -21,7 +22,6 @@ use std::sync::{Arc, OnceLock};
 #[derive(Debug, Clone, Deserialize)]
 struct BrandEntry {
     name: String,
-    icon: String,
     #[serde(default)]
     ids: Vec<u8>,
     #[serde(default)]
@@ -57,9 +57,9 @@ fn brands() -> &'static Arc<BrandsFile> {
                 }
             }
         });
-        // 2) 运行时资源清单：<数据目录>/brands.json
+        // 2) 系统/开发态品牌清单（不走用户图标资源根）
         let parsed = loaded.unwrap_or_else(|| {
-            let res = crate::resources::resource("brands.json");
+            let res = crate::resources::brands_file();
             match std::fs::read_to_string(&res) {
                 Ok(s) => match serde_json::from_str::<BrandsFile>(&s) {
                     Ok(v) => v,
@@ -96,13 +96,6 @@ pub fn brand_name(brand: u8) -> String {
     find_brand(brand)
         .map(|e| e.name.clone())
         .unwrap_or_else(|| "未知".to_string())
-}
-
-/// 品牌 ID → 图标文件名（未知段返回 device_default.svg）。
-pub fn brand_icon_file(brand: u8) -> String {
-    find_brand(brand)
-        .map(|e| e.icon.clone())
-        .unwrap_or_else(|| "device_default.svg".to_string())
 }
 
 /// 可选品牌清单（adv_brand 交互列表 / GUI 下拉）：(写回值, 显示名)。
@@ -195,13 +188,6 @@ mod tests {
         // 35 只在 ranges 内
         assert_eq!(brand_name(35), "小米");
         assert_eq!(brand_name(65), "未知");
-    }
-
-    #[test]
-    fn brand_icon_from_json() {
-        assert_eq!(brand_icon_file(30), "device_xiaomi.svg");
-        assert_eq!(brand_icon_file(31), "device_redmi.svg");
-        assert_eq!(brand_icon_file(0), "device_default.svg");
     }
 
     #[test]

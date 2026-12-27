@@ -20,10 +20,10 @@ mta-rs/                 主 workspace（8 个 crate）
   crates/mta-rs-gtk/       GTK4 前端（二进制 mta-rs-gtk）
   crates/mta-rs-p2p-helper/  root helper：P2P GO 建组
   crates/mta-rs-bt-helper/   root helper：蓝牙复位
-  resources/            brands.json 与品牌/托盘/应用图标（运行时读取）
-  install-user.sh       安装 CLI + 双 root helper
-  install-gtk.sh        安装 GTK + 双 root helper
-  uninstall.sh          清理安装痕迹
+  resources/            brands.json（core）、icons/brands/icon-map.json 与品牌/托盘/应用图标（GTK，运行时读取）
+  install-user.sh       本机用户级安装 CLI + 双 root helper（不入库）
+  install-gtk.sh        本机用户级安装 GTK + 双 root helper（不入库）
+  uninstall.sh          本机卸载清理（不入库）
   package-deb.sh        构建三个平级 .deb
 mta-rs-capture/         独立通信采集诊断工程（不参与主 workspace 构建）
 docs/                   框架与技术实现、通信构造规则、交互设计、CLI 说明书、日志文案清单
@@ -46,7 +46,7 @@ cargo build --release -p mta-rs-cli      # 仅 CLI（mta-rs）
 cargo build --release -p mta-rs-gtk      # 仅 GTK（mta-rs-gtk）
 ```
 
-用户级安装（含双 root helper，需 sudo）：
+用户级安装（本机脚本，不入库；含双 root helper，需 sudo；正式安装推荐下方 deb）：
 
 ```sh
 cd mta-rs

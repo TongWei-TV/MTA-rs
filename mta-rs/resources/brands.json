@@ -1,16 +1,16 @@
 {
   "brands": [
-    { "name": "未知",     "icon": "device_default.svg", "ids": [0],  "ranges": [],         "selectable": true },
-    { "name": "魅族",     "icon": "device_meizu.svg",   "ids": [50], "ranges": [[50,59]],  "selectable": true },
-    { "name": "小米",     "icon": "device_xiaomi.svg",  "ids": [30], "ranges": [[30,39]],  "selectable": true },
-    { "name": "Redmi",    "icon": "device_redmi.svg",   "ids": [31], "ranges": [],         "selectable": true },
-    { "name": "OPPO",     "icon": "device_oppo.svg",    "ids": [10], "ranges": [[10,19]],  "selectable": true },
-    { "name": "realme",   "icon": "device_realme.svg",  "ids": [11], "ranges": [],         "selectable": true },
-    { "name": "vivo",     "icon": "device_vivo.svg",    "ids": [20], "ranges": [[20,29]],  "selectable": true },
-    { "name": "一加",     "icon": "device_oneplus.svg", "ids": [41], "ranges": [[41,45]],  "selectable": true },
-    { "name": "三星",     "icon": "device_samsung.svg", "ids": [70], "ranges": [[70,75]],  "selectable": true },
-    { "name": "未知品牌1", "icon": "device_default.svg", "ids": [],  "ranges": [[80,89]],   "selectable": false },
-    { "name": "未知品牌2", "icon": "device_default.svg", "ids": [],  "ranges": [[100,109]], "selectable": false },
-    { "name": "未知品牌3", "icon": "device_default.svg", "ids": [],  "ranges": [[110,119]], "selectable": false }
+    { "name": "未知",     "ids": [0],  "ranges": [],         "selectable": true },
+    { "name": "魅族",     "ids": [50], "ranges": [[50,59]],  "selectable": true },
+    { "name": "小米",     "ids": [30], "ranges": [[30,39]],  "selectable": true },
+    { "name": "Redmi",    "ids": [31], "ranges": [],         "selectable": true },
+    { "name": "OPPO",     "ids": [10], "ranges": [[10,19]],  "selectable": true },
+    { "name": "realme",   "ids": [11], "ranges": [],         "selectable": true },
+    { "name": "vivo",     "ids": [20], "ranges": [[20,29]],  "selectable": true },
+    { "name": "一加",     "ids": [41], "ranges": [[41,45]],  "selectable": true },
+    { "name": "三星",     "ids": [70], "ranges": [[70,75]],  "selectable": true },
+    { "name": "未知品牌1", "ids": [],  "ranges": [[80,89]],   "selectable": false },
+    { "name": "未知品牌2", "ids": [],  "ranges": [[100,109]], "selectable": false },
+    { "name": "未知品牌3", "ids": [],  "ranges": [[110,119]], "selectable": false }
   ]
 }

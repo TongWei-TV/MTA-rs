@@ -31,7 +31,7 @@ fi
 # 公共部分：运行时资源 + 两个 root helper + systemd / D-Bus / polkit 配置。
 COMMON="$PKGDIR/common"
 install -d -m755 "$COMMON/DEBIAN" "$COMMON/usr/bin" \
-    "$COMMON/usr/share/mta-rs/icons/brands" \
+    "$COMMON/usr/share/mta-rs/icons" \
     "$COMMON/lib/systemd/system" \
     "$COMMON/usr/share/dbus-1/system-services" \
     "$COMMON/usr/share/dbus-1/system.d" \
@@ -42,7 +42,6 @@ install -m755 target/release/mta-rs-bt-helper "$COMMON/usr/bin/"
 install -m755 target/release/mta-rs-p2p-helper "$COMMON/usr/bin/"
 install -m644 resources/brands.json "$COMMON/usr/share/mta-rs/"
 install -m644 resources/icons/tray-*.argb "$COMMON/usr/share/mta-rs/icons/"
-install -m644 resources/icons/brands/* "$COMMON/usr/share/mta-rs/icons/brands/"
 
 sed "s|@BIN@|/usr/bin/mta-rs-bt-helper|g" \
     crates/mta-rs-bt-helper/data/mta-rs-bt-helper.service \
@@ -86,11 +85,18 @@ install -m755 debian-cli-prerm "$CLI/DEBIAN/prerm"
 # GTK4 前端。
 GTK="$PKGDIR/gtk"
 install -d -m755 "$GTK/DEBIAN" "$GTK/usr/bin" \
+    "$GTK/usr/lib/mta-rs" \
+    "$GTK/usr/share/mta-rs/icons/brands" \
     "$GTK/usr/share/applications" \
     "$GTK/usr/share/dbus-1/services" \
     "$GTK/usr/share/icons/hicolor/scalable/apps" \
     "$GTK/usr/share/doc/mta-rs-gtk"
 install -m755 target/release/mta-rs-gtk "$GTK/usr/bin/"
+install -m755 debian-seed-user-data.sh "$GTK/usr/lib/mta-rs/seed-user-data.sh"
+install -m644 resources/icons/brands/icon-map.json \
+    "$GTK/usr/share/mta-rs/icons/brands/"
+install -m644 resources/icons/brands/*.png \
+    "$GTK/usr/share/mta-rs/icons/brands/"
 install -m644 debian-copyright "$GTK/usr/share/doc/mta-rs-gtk/copyright"
 install -m644 resources/icons/mta-rs-app-icon.svg \
     "$GTK/usr/share/icons/hicolor/scalable/apps/io.github.mta_rs.MtaRs.svg"
@@ -112,6 +118,8 @@ fi
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database -q /usr/share/applications 2>/dev/null || true
 fi
+# 补齐目标用户的品牌图标映射与 PNG（只补缺失文件）
+/usr/lib/mta-rs/seed-user-data.sh gtk
 exit 0
 EOF
 chmod 755 "$GTK/DEBIAN/postinst"

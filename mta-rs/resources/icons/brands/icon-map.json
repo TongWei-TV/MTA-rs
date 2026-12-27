@@ -1,0 +1,13 @@
+{
+  "default": "device_default.png",
+  "icons": {
+    "魅族": "device_meizu.png",
+    "小米": "device_xiaomi.png",
+    "Redmi": "device_redmi.png",
+    "OPPO": "device_oppo.png",
+    "realme": "device_realme.png",
+    "vivo": "device_vivo.png",
+    "一加": "device_oneplus.png",
+    "三星": "device_samsung.png"
+  }
+}
