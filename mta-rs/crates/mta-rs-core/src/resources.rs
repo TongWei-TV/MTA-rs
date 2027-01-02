@@ -6,7 +6,8 @@
 //!   **不读** `$XDG_DATA_HOME/mta-rs`（用户图标根）。
 //! - GTK 图标（`icon-map.json`、品牌 PNG、托盘 ARGB）由 [`resource`] 按文件依次查
 //!   用户图标根 `$XDG_DATA_HOME/mta-rs`（缺省 `~/.local/share/mta-rs`）、
-//!   系统根 `/usr/share/mta-rs`、开发态源码树；用户只需放自定义文件即可覆盖。
+//!   系统根 `/usr/share/mta-rs`、开发态源码树；用户只需放自定义文件即可覆盖；
+//!   这些图标均由 deb `mta-rs-gtk` 携带，common/纯 CLI 不部署。
 
 use std::path::PathBuf;
 

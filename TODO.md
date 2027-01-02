@@ -1,5 +1,9 @@
 # 待办 / 已完成记录（2026-12-06）
 
+## 📌 待办（2026-12-27）
+
+- [ ] **尝试使用标准方法：已有凭据 Join-a-Group** —— 当前接收端 `mta-rs/crates/mta-rs-io/src/wifi.rs:50-79,98-174` 只用 `nmcli` 普通 STA profile（且硬写 `802-11-wireless.bssid` + `hidden yes`），未用 wpa_supplicant 的 P2P 协议（`p2p_connect`/`p2p_prov_disc`）。目标是探索在已有 GO 的 SSID+PSK（及 P2P Device Address）时，走标准 P2P Join-a-Group 路径连接发送端 GO，替代/兜底当前硬锁 BSSID 的 STA 连接，解决红米 `66:ca:c4:6f:08:13`（P2P Device Address，非 group BSSID）导致的 `未找到 Wi-Fi 网络`。需要验证 wpa_supplicant P2P client 实例如何与现有 GO helper、NetworkManager 共存（或统一接管），以及如何复用已有凭据而不触发 WPS/PIN 交互。
+
 ## 📌 2026-12-25 TODO 记录：红米 Note 11T Pro+ 扫描/发送问题更正
 
 - 用户记录："红米 Note 11T Pro+ 扫描/发送问题，实际修复内容有误，实际做的对应扫描不到红米的修复全撤回了，实测红米手机重启之后扫描正常，我判断大概率是红米手机的问题，不是项目识别方法的问题。"

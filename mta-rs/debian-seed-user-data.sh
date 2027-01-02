@@ -74,4 +74,7 @@ copy_missing "$SYS_ROOT/icons/brands/icon-map.json" \
 for f in "$SYS_ROOT"/icons/brands/device_*.png; do
     [ -e "$f" ] && copy_missing "$f" "$SEED_ROOT/icons/brands/${f##*/}"
 done
+for f in "$SYS_ROOT"/icons/tray-*.argb; do
+    [ -e "$f" ] && copy_missing "$f" "$SEED_ROOT/icons/${f##*/}"
+done
 exit 0

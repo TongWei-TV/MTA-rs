@@ -18,8 +18,9 @@
 //!   name=io.github.mta_rs.P2PHelper
 //!   path=/io/github/mta_rs/P2PHelper
 //!   iface=io.github.mta_rs.P2PHelper
-//!     CreateGroup(ifname, ssid, psk, band) -> (bssid, p2p_dev_addr, actual_freq)
+//!     CreateGroup(ifname, ssid, psk, band, target_freq) -> (bssid, p2p_dev_addr, actual_freq)
 //!       band=2/5 表示只要求 2.4GHz/5GHz 频段，具体信道由 wpa_supplicant 选；
+//!       target_freq>0 时强制 p2p_group_add 在该 MHz 信道建组，0 表示沿用自动选频；
 //!       actual_freq 是从 wpa_cli status 的 freq= 读出的实际 MHz。
 //!     DestroyGroup() -> ()
 //!     Active() -> bool
@@ -87,9 +88,10 @@ impl P2pHelper {
         ssid: String,
         psk: String,
         band: u32,
+        target_freq: u32,
     ) -> zbus::fdo::Result<(String, String, u32)> {
         let s = self
-            .create_group_inner(&ifname, &ssid, &psk, band)
+            .create_group_inner(&ifname, &ssid, &psk, band, target_freq)
             .await
             .map_err(|e| zbus::fdo::Error::Failed(format!("{e:#}")))?;
         Ok(s)
@@ -114,8 +116,11 @@ impl P2pHelper {
         ssid: &str,
         psk: &str,
         band: u32,
+        target_freq: u32,
     ) -> Result<(String, String, u32)> {
-        let r = self.create_group_body(ifname, ssid, psk, band).await;
+        let r = self
+            .create_group_body(ifname, ssid, psk, band, target_freq)
+            .await;
         if r.is_err() {
             // 5GHz 失败后发送端会立刻以 2.4GHz 重试；先完整拆掉半成品，
             // 避免残留 supplicant/组接口让下一次建组也失败。
@@ -132,6 +137,7 @@ impl P2pHelper {
         ssid: &str,
         psk: &str,
         band: u32,
+        target_freq: u32,
     ) -> Result<(String, String, u32)> {
         // 自愈：发现残留会话先清理（上次发送异常/应用崩溃可能没调 DestroyGroup）
         if self.state.lock().unwrap().supplicant_pid.is_some() {
@@ -145,7 +151,7 @@ impl P2pHelper {
             return Err(anyhow!("不支持的频段: {band}（只允许 2 或 5）"));
         }
 
-        info!("[HELPER] CreateGroup ifname={ifname} ssid={ssid} band={band}GHz");
+        info!("[HELPER] CreateGroup ifname={ifname} ssid={ssid} band={band}GHz target_freq={target_freq}MHz");
 
         // 清僵尸 dnsmasq：旧版本留下的进程按 `dnsmasq.*mta-rs-wpa` 根本匹配不到，
         // 一直占着 192.168.49.1:67，新 dnsmasq 绑不上就静默退出 → 接收端拿到 OFFER
@@ -245,13 +251,18 @@ impl P2pHelper {
         ] {
             wpa_cli(ifname, &["set_network", &id, k, &v])?;
         }
-        // freq=2/5 是 wpa_supplicant 的频段偏好语法；具体信道由它自动选择。
+        // freq=2/5 让 wpa_supplicant 自动选该频段最佳信道；target_freq>0 强制指定 MHz。
+        let freq_arg = if target_freq > 0 {
+            target_freq.to_string()
+        } else {
+            band.to_string()
+        };
         let add = wpa_cli(
             ifname,
             &[
                 "p2p_group_add",
                 &format!("persistent={id}"),
-                &format!("freq={band}"),
+                &format!("freq={freq_arg}"),
             ],
         );
         add?;

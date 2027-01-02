@@ -30,11 +30,6 @@ pub fn run() -> glib::ExitCode {
     // 日志最早初始化；级别取配置（RUST_LOG 环境变量可覆盖）。
     let log_handle = logging::init(config::load().log_level);
 
-    // 把网络能力提升到 ambient set：P2P GO 要 spawn `ip` / `dnsmasq` 子进程，
-    // 文件能力不跨 execve，只有 ambient 能被非特权子进程继承。
-    // 未授予文件能力时此调用无害（只是打日志）。
-    mta_rs_io::p2p_go::raise_ambient_caps();
-
     // 默认静默启动：接收服务在托盘/后台运行，不弹设置窗口。
     // --settings  显式打开设置；--hidden 保留兼容（等同默认行为）。
     let show_settings = std::env::args().any(|a| a == "--settings");
@@ -186,7 +181,7 @@ pub struct Ui {
     pub status_row: RefCell<Option<glib::WeakRef<adw::ActionRow>>>,
     /// 只反映服务状态的最短描述（不含传输进度），供设置窗晚开时初始化。
     pub service_status: RefCell<String>,
-    pub send_panel: RefCell<Option<SendPanel>>,
+    pub send_panel: RefCell<Option<Rc<SendPanel>>>,
     pub send_tx: async_channel::Sender<SendIntent>,
     pub send_status_rx: async_channel::Receiver<SendStatus>,
     /// 当前在途发送任务的后端控制句柄：取消按钮/面板关闭时调用 send_cancel。
@@ -262,6 +257,7 @@ impl Ui {
                             files: intent.files.clone(),
                             sender_name: intent.sender_name.clone(),
                             auto_resend_credentials: intent.auto_resend_credentials,
+                            go_freq_policy: intent.go_freq_policy.clone(),
                             cancel: intent.cancel.clone(),
                         },
                         ev_tx,
@@ -316,6 +312,8 @@ impl Ui {
                                     }
                                 }
                                 mta_rs_sender::Event::Completed => {
+                                    *app_send_control.borrow_mut() = None;
+                                    busy.set(false);
                                     let _ = status_tx.try_send(SendStatus::terminal(
                                         "发送完成，对端已确认",
                                         "发送成功",
@@ -324,6 +322,8 @@ impl Ui {
                                     notify::send_completed(&ui_app, &device_name);
                                 }
                                 mta_rs_sender::Event::Rejected { reason } => {
+                                    *app_send_control.borrow_mut() = None;
+                                    busy.set(false);
                                     // 终态文案按 reason 优先映射，不受阶段影响。
                                     let row = match reason.trim() {
                                         "user refuse" => "对方已拒绝",
@@ -339,6 +339,8 @@ impl Ui {
                                     notify::send_failed(&ui_app, &format!("对端拒绝: {reason}"));
                                 }
                                 mta_rs_sender::Event::Incomplete => {
+                                    *app_send_control.borrow_mut() = None;
+                                    busy.set(false);
                                     let _ = status_tx.try_send(SendStatus::terminal(
                                         "对端报告文件未收齐",
                                         "文件传输缺失",
@@ -347,6 +349,8 @@ impl Ui {
                                     notify::send_failed(&ui_app, "对方未收齐文件");
                                 }
                                 mta_rs_sender::Event::Cancelled => {
+                                    *app_send_control.borrow_mut() = None;
+                                    busy.set(false);
                                     let _ = status_tx.try_send(SendStatus::terminal(
                                         "已取消发送（已通知对端）",
                                         "取消发送",
@@ -354,10 +358,14 @@ impl Ui {
                                     ));
                                 }
                                 mta_rs_sender::Event::Failed { reason } => {
+                                    *app_send_control.borrow_mut() = None;
+                                    busy.set(false);
                                     // anyhow 错误链很长（含 GDBus 底层原始报错如
                                     // "the target object was either not present or removed"），
                                     // 顶部状态行只显示简短的用户可读提示；完整链仍进桌面通知供诊断。
-                                    let brief = if reason.contains("连接接收端蓝牙") {
+                                    let brief = if reason.contains("mta-rs-p2p-helper.service 不可用") {
+                                        "服务异常：mta-rs-p2p-helper.service 不可用".to_string()
+                                    } else if reason.contains("连接接收端蓝牙") {
                                         "连接接收端蓝牙超时/失败".to_string()
                                     } else {
                                         reason.clone()
@@ -375,7 +383,10 @@ impl Ui {
                                     ));
                                     notify::send_failed(&ui_app, &reason);
                                 }
-                                mta_rs_sender::Event::Finished => {}
+                                mta_rs_sender::Event::Finished => {
+                                    *app_send_control.borrow_mut() = None;
+                                    busy.set(false);
+                                }
                             }
                         }
                         // 事件通道关闭（任务线程结束）→ 释放发送权与控制句柄。
@@ -660,7 +671,9 @@ impl Ui {
             // 发送通知的「取消发送」按钮：走后端 SendControl::send_cancel。
             let ui = self.clone();
             let action = gio::SimpleAction::new("cancel-send", None);
-            action.connect_activate(move |_, _| ui.cancel_current_send());
+            action.connect_activate(move |_, _| {
+                let _ = ui.cancel_current_send();
+            });
             app.add_action(&action);
         }
         {
@@ -1157,11 +1170,11 @@ impl Ui {
     /// 取消当前发送任务：走后端 SendControl::send_cancel（先发 status type=3，
     /// 再 cleanup 分组/BLE）。async 方法含 IO 等待，放到独立线程的一次性
     /// current_thread runtime 里跑，避免阻塞 GTK 主线程（照 CLI Ctrl-C 写法）。
-    pub fn cancel_current_send(&self) {
+    pub fn cancel_current_send(&self) -> bool {
         let control = self.send_control.borrow().clone();
         let Some(control) = control else {
             tracing::info!("[SEND] cancel-send：当前无在途任务，忽略");
-            return;
+            return false;
         };
         // 撤销「正在发送文件」通知（含通知上的「取消发送」按钮本身），
         // 避免任务已取消但通知仍停留/仍显示取消按钮。
@@ -1176,6 +1189,7 @@ impl Ui {
             })
             .ok();
         tracing::info!("[SEND] 已触发 send_cancel");
+        true
     }
 
     pub fn open_download_dir(&self) {

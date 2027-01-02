@@ -121,7 +121,7 @@ $ mta-rs send ~/Pictures/a.jpg
 
 ### 2.3 安装脚本（CLI 侧要点）
 
-两个 root helper 与安装总览见框架说明书 §6；CLI 侧要点：deb `mta-rs-cli` 包把单 bin `mta-rs` 装到 `/usr/bin/mta-rs`，并由 postinst 设 `cap_net_admin,cap_net_bind_service,cap_net_raw+eip` 文件能力（本地回退建组兜底）；公共品牌清单与托盘 ARGB 由 `mta-rs-common` 装到 `/usr/share/mta-rs`，用户覆盖放 `~/.config/mta-rs/brands.json`，用户图标根由 deb gtk 包建立；CLI 建 P2P GO 优先走 root helper。
+两个 root helper 与安装总览见框架说明书 §6；CLI 侧要点：deb `mta-rs-cli` 包把单 bin `mta-rs` 装到 `/usr/bin/mta-rs`，并由 postinst 设 `cap_net_admin,cap_net_bind_service,cap_net_raw+eip` 文件能力（本地回退建组兜底）；公共品牌清单由 `mta-rs-common` 装到 `/usr/share/mta-rs`，用户覆盖放 `~/.config/mta-rs/brands.json`，托盘 ARGB 等 GTK 图标与用户图标根由 deb gtk 包建立；CLI 建 P2P GO 优先走 root helper。
 
 ### 2.4 设置 CLI：子命令
 

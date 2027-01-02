@@ -382,6 +382,7 @@ pub fn send(files: &[String], opts: &Opts) -> Result<()> {
             files: paths.clone(),
             sender_name: sender_name.clone(),
             auto_resend_credentials: cfg.auto_resend_credentials,
+            go_freq_policy: cfg.go_freq_policy.clone(),
             cancel: cancel.clone(),
         };
         let (tx, rx) = unbounded::<SendEvent>();
@@ -735,7 +736,7 @@ pub fn reset_bluetooth() -> Result<()> {
             "/io/github/mta_rs/BluetoothReset",
             "io.github.mta_rs.BluetoothReset",
         ).await?;
-        let summary: String = proxy.call("reset", &()).await?;
+        let summary: String = proxy.call("Reset", &()).await?;
         println!("蓝牙复位完成: {summary}");
         Ok(())
     })

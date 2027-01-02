@@ -5,6 +5,7 @@ mta-rs/target/
 
 # ---- 本机用户安装与 Debian 打包产物（不入库）----
 /*.deb
+/mta-rs/*.deb
 /mta-rs/install-user.sh
 /mta-rs/install-gtk.sh
 /mta-rs/uninstall.sh

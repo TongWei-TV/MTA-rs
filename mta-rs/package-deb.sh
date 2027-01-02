@@ -1,8 +1,8 @@
 #!/bin/sh
 # 从当前源码树构建 mta-rs 三个平级 .deb（不需要 root，产物写到工作区）：
-#   mta-rs-common_0.1.2_amd64.deb  共用资源 + 两个 root helper
-#   mta-rs-cli_0.1.2_amd64.deb     CLI 前端（Depends: mta-rs-common）
-#   mta-rs-gtk_0.1.2_amd64.deb     GTK4 前端（Depends: mta-rs-common）
+#   mta-rs-common_0.1.3_amd64.deb  共用资源 + 两个 root helper
+#   mta-rs-cli_0.1.3_amd64.deb     CLI 前端（Depends: mta-rs-common）
+#   mta-rs-gtk_0.1.3_amd64.deb     GTK4 前端（Depends: mta-rs-common）
 set -eu
 cd "$(dirname "$0")"
 ROOT=$(cd .. && pwd)
@@ -13,7 +13,7 @@ fi
 # 默认在线拉依赖；本机离线缓存可用时可通过 CARGO_NET_OFFLINE=true 离线构建
 cargo build --release --workspace
 
-VERSION=0.1.2
+VERSION=0.1.3
 ARCH=amd64
 PKGDIR="$ROOT/pkg"
 mkdir -p "$PKGDIR"
@@ -41,7 +41,6 @@ install -d -m755 "$COMMON/DEBIAN" "$COMMON/usr/bin" \
 install -m755 target/release/mta-rs-bt-helper "$COMMON/usr/bin/"
 install -m755 target/release/mta-rs-p2p-helper "$COMMON/usr/bin/"
 install -m644 resources/brands.json "$COMMON/usr/share/mta-rs/"
-install -m644 resources/icons/tray-*.argb "$COMMON/usr/share/mta-rs/icons/"
 
 sed "s|@BIN@|/usr/bin/mta-rs-bt-helper|g" \
     crates/mta-rs-bt-helper/data/mta-rs-bt-helper.service \
@@ -97,6 +96,8 @@ install -m644 resources/icons/brands/icon-map.json \
     "$GTK/usr/share/mta-rs/icons/brands/"
 install -m644 resources/icons/brands/*.png \
     "$GTK/usr/share/mta-rs/icons/brands/"
+install -m644 resources/icons/tray-*.argb \
+    "$GTK/usr/share/mta-rs/icons/"
 install -m644 debian-copyright "$GTK/usr/share/doc/mta-rs-gtk/copyright"
 install -m644 resources/icons/mta-rs-app-icon.svg \
     "$GTK/usr/share/icons/hicolor/scalable/apps/io.github.mta_rs.MtaRs.svg"
@@ -108,7 +109,7 @@ sed "s|@BIN@|/usr/bin/mta-rs-gtk|g" \
     > "$GTK/usr/share/dbus-1/services/io.github.mta_rs.MtaRs.service"
 chmod 644 "$GTK"/usr/share/applications/* "$GTK"/usr/share/dbus-1/services/*
 install -m755 debian-common-postrm "$GTK/DEBIAN/postrm"
-# GTK 包只刷新图标/桌面缓存，不动 helper 与 setcap
+# GTK 包只刷新图标/桌面缓存，不动 helper
 cat > "$GTK/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e

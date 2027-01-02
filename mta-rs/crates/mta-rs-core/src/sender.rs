@@ -130,7 +130,22 @@ impl SenderProtocol {
                 Step::WaitForDownload
             }
             (_, "action", "status") => {
-                let (type_, reason) = status_of(msg).unwrap_or((STATUS_OK, String::new()));
+                let Some((type_, reason)) = status_of(msg) else {
+                    return Step::Ignore;
+                };
+                // 与真机一致：taskId 必须逐字匹配本会话，避免旧任务/串包 status 翻案。
+                let status_task_id = msg
+                    .payload
+                    .as_ref()
+                    .and_then(|p| p.get("taskId").or_else(|| p.get("id")))
+                    .and_then(|v| v.as_str());
+                if self
+                    .request
+                    .as_ref()
+                    .is_some_and(|r| status_task_id != Some(r.task_id.as_str()))
+                {
+                    return Step::Ignore;
+                }
                 let (next, reason) = if type_ == STATUS_OK {
                     (State::Completed, reason)
                 } else if type_ == 2 {
@@ -269,6 +284,31 @@ mod tests {
             }
         );
         assert!(p.state.is_terminal());
+    }
+
+    #[test]
+    fn status_with_mismatched_task_id_is_ignored() {
+        let mut p = SenderProtocol::new();
+        let Step::SendVersion { id, .. } = p.start() else {
+            panic!("expected version")
+        };
+        p.on_msg(&format!("ack:{id}:versionNegotiation?{{\"version\":1}}"));
+        let Step::SendRequest { id, .. } = p.send_request(request()) else {
+            panic!("expected request")
+        };
+        p.on_msg(&format!("ack:{id}:sendRequest"));
+        assert_eq!(
+            p.on_msg(r#"action:101:status?{"taskId":"other","type":1}"#),
+            Step::Ignore
+        );
+        assert_eq!(p.state, State::WaitingDownload);
+        assert_eq!(
+            p.on_msg(r#"action:102:status?{"taskId":"t1","type":1}"#),
+            Step::Done {
+                state: State::Completed,
+                reason: String::new()
+            }
+        );
     }
 
     #[test]

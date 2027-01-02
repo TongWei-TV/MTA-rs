@@ -16,7 +16,7 @@ use zbus::proxy;
 )]
 trait Helper {
     #[zbus(name = "CreateGroup")]
-    fn create_group(&self, ifname: &str, ssid: &str, psk: &str, band: u32)
+    fn create_group(&self, ifname: &str, ssid: &str, psk: &str, band: u32, target_freq: u32)
         -> zbus::Result<(String, String, u32)>;
     #[zbus(name = "DestroyGroup")]
     fn destroy_group(&self) -> zbus::Result<()>;
@@ -24,13 +24,21 @@ trait Helper {
     fn active(&self) -> zbus::Result<bool>;
 }
 
-/// 检测 helper 是否可用（系统 D-Bus 上有这个名字）。
+/// 检测 helper 是否可用：系统 D-Bus 上必须存在 `io.github.mta_rs.P2PHelper` 服务，
+/// 且能响应 `Active()`。`HelperProxy::new()` 只构造占位代理，不会触发 D-Bus 激活，
+/// 因此必须做一次真实方法调用才能发现 `.service` 缺失/被禁用。
+///
+/// 注意 `Active()` 的**返回值**表示「当前是否有活跃 P2P GO 会话」（supplicant_pid
+/// 是否存在），空闲时正常返回 `false`；可用性只看这次调用是否成功。
 pub async fn available() -> bool {
     let conn = match zbus::Connection::system().await {
         Ok(c) => c,
         Err(_) => return false,
     };
-    HelperProxy::new(&conn).await.is_ok()
+    let Ok(proxy) = HelperProxy::new(&conn).await else {
+        return false;
+    };
+    proxy.active().await.is_ok()
 }
 
 /// 通过 helper 建组。ssid/psk 来自 p2p_group.json，构建后即是实际凭据，
@@ -41,6 +49,7 @@ pub async fn create_group(
     ssid: &str,
     psk: &str,
     band: u32,
+    target_freq: u32,
 ) -> Result<super::p2p_go::GroupInfo> {
     let conn = zbus::Connection::system()
         .await
@@ -49,9 +58,11 @@ pub async fn create_group(
         .await
         .context("找不到 P2P helper（请先安装并启动 mta-rs-p2p-helper.service）")?;
     let (bssid, p2p_dev_addr, actual_freq) = proxy
-        .create_group(ifname, ssid, psk, band)
+        .create_group(ifname, ssid, psk, band, target_freq)
         .await
-        .context("helper CreateGroup 失败")?;
+        .with_context(|| {
+            format!("helper CreateGroup 失败（band={band}, target_freq={target_freq}MHz）")
+        })?;
     Ok(super::p2p_go::GroupInfo {
         id: id.to_string(),
         ssid: ssid.to_string(),

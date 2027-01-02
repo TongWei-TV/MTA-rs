@@ -31,6 +31,8 @@ pub struct SendJob {
     pub sender_name: String,
     /// 设置里是否允许接收端未接入时自动重发凭据。
     pub auto_resend_credentials: bool,
+    /// GO 建组选频策略："peer_wifi" / "auto"。
+    pub go_freq_policy: String,
     /// 用户取消发送（先发 status 再断网）。
     pub cancel: Arc<AtomicBool>,
 }
@@ -41,7 +43,7 @@ pub struct SendJob {
 pub struct SendControl {
     cancel: Arc<AtomicBool>,
     ble: Arc<Mutex<Option<bluer::Device>>>,
-    group: Arc<Mutex<Option<(String, bool)>>>,
+    group: Arc<Mutex<Option<String>>>,
     ws: Arc<Mutex<Option<sender_transport::WsCleanup>>>,
 }
 
@@ -61,9 +63,9 @@ impl SendControl {
         }
     }
 
-    fn set_group(&self, ifname: &str, via_helper: bool) {
+    fn set_group(&self, ifname: &str) {
         if let Ok(mut guard) = self.group.lock() {
-            *guard = Some((ifname.to_string(), via_helper));
+            *guard = Some(ifname.to_string());
         }
     }
 
@@ -101,8 +103,8 @@ impl SendControl {
         // WS 清理句柄只属于取消动作；资源清理阶段直接丢弃。
         let _ = self.ws.lock().ok().and_then(|mut guard| guard.take());
         let group = self.group.lock().ok().and_then(|mut guard| guard.take());
-        if let Some((ifname, via_helper)) = group {
-            cleanup_group(&ifname, via_helper).await;
+        if let Some(ifname) = group {
+            cleanup_group(&ifname).await;
         }
         self.cleanup_ble().await;
     }
@@ -180,6 +182,17 @@ async fn run_inner(job: SendJob, events: Sender<Event>, control: &SendControl) -
         return Err(anyhow!("网卡不支持 Wi-Fi Direct（P2P）"));
     }
 
+    // 连接接收端前先检查 root helper，避免已连上 BLE 才发现服务不可用。
+    // 直接走后端异步事件，前端行为与其它发送失败完全一致（顶部状态行 + 条目「服务异常」）。
+    if !mta_rs_io::p2p_helper::available().await {
+        let reason = "服务异常：mta-rs-p2p-helper.service 不可用，无法建立 Wi-Fi Direct GO；请先恢复该服务";
+        emit(Event::Failed {
+            reason: reason.to_string(),
+        });
+        emit(Event::Finished);
+        return Err(anyhow!(reason));
+    }
+
     emit(Event::Preparing {
         device: job.device.name.clone(),
     });
@@ -220,66 +233,95 @@ async fn run_inner(job: SendJob, events: Sender<Event>, control: &SendControl) -
             .map(|k| format!("{}...(长度{})", &k[..k.len().min(20)], k.len()))
     );
 
-    // 1) 建网：真 P2P GO（root helper 优先，失败回退本地建组）。
+    // 1) 建网：仅通过 root helper 建立真 P2P GO（不再提供本地建组回退）。
     //    顺序：建网 → 等芯片稳定 → BLE 写凭据（接收端收到凭据后会立即连热点）。
-    let mut via_helper = false;
     let bands = preferred_bands(job.device.flags);
     info!(
         "[SEND-SVC] 对端 flags={:?}，创建 GO 频段尝试顺序={:?}",
         job.device.flags, bands
     );
-    // 优先 root helper：独立 supplicant + persistent 凭据，稳定且不需读密码。
-    let helper_result = if mta_rs_io::p2p_helper::available().await {
-        // SSID/id/PSK/bssid 复用持久化分组；PSK 与 SSID 同生命周期。
-        let stored = p2p_go::prepare_group(&ifname).await;
-        let mut result: Option<Result<p2p_go::GroupInfo>> = None;
-        for band in bands {
-            match mta_rs_io::p2p_helper::create_group(
-                &ifname,
-                &stored.id,
-                &stored.ssid,
-                &stored.psk,
-                *band,
-            )
-            .await
-            {
-                Ok(g) => {
-                    result = Some(Ok(g));
-                    break;
-                }
-                Err(e) => {
-                    if *band == 5 && bands.len() > 1 {
-                        warn!("[SEND-SVC] helper 5GHz 建组失败，回退 2.4GHz: {e:#}");
-                    } else {
-                        result = Some(Err(e));
-                    }
-                }
-            }
-        }
-        result.unwrap_or_else(|| Err(anyhow!("helper 未尝试任何频段")))
-    } else {
-        Err(anyhow!("P2P helper 未安装或未启动，使用本地建组"))
-    };
-    let group = match helper_result {
-        Ok(g) => {
-            via_helper = true;
+    // SSID/id/PSK/bssid 复用持久化分组；PSK 与 SSID 同生命周期。
+    let stored = p2p_go::prepare_group(&ifname).await;
+    let target_freq = match job.go_freq_policy.as_str() {
+        "peer_wifi" => {
+            let freq = ble_info
+                .get("frequency")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .and_then(|f| u32::try_from(f).ok())
+                .filter(|f| (2400..=2500).contains(f) || (5000..=6000).contains(f));
+            // 仅当上报频率是 5GHz 时优先采用；2.4GHz/无效/无上报则 target_freq=0，
+            // 建组回退原按能力选频（preferred_bands）。
+            let peer_freq = freq.filter(|f| (5000..=6000).contains(f));
             info!(
-                "[SEND-SVC] P2P GO 由 root helper 建立: ssid={} bssid={} freq={}MHz",
-                g.ssid, g.mac, g.freq
+                "[SEND-SVC] GO 选频策略=peer_wifi，接收端上报 WiFi 频率={freq:?}，\
+                 采用的 5GHz 上报频率={peer_freq:?}"
             );
-            g
+            peer_freq.unwrap_or(0)
         }
-        Err(e) => {
-            warn!("[SEND-SVC] helper 建组失败，回退本地路径: {e:#}");
-            match p2p_go::start_p2p_group(&ifname, bands).await {
-                Ok(g) => g,
-                Err(e) => {
-                    p2p_go::stop_group(&ifname).await;
-                    return Err(e).context("启动 Wi-Fi Direct GO 失败（P2P 控制面或网络权限不可用）");
+        _ => {
+            info!("[SEND-SVC] GO 选频策略=auto，沿用原 [5,2] 自动选频");
+            0
+        }
+    };
+    let mut result: Option<Result<p2p_go::GroupInfo>> = None;
+    for band in bands {
+        match mta_rs_io::p2p_helper::create_group(
+            &ifname,
+            &stored.id,
+            &stored.ssid,
+            &stored.psk,
+            *band,
+            target_freq,
+        )
+        .await
+        {
+            Ok(g) => {
+                result = Some(Ok(g));
+                break;
+            }
+            Err(e) => {
+                // 强制频率建组失败时回退原自动选频策略，避免整个发送失败。
+                if target_freq > 0 {
+                    warn!(
+                        "[SEND-SVC] helper 指定频率 {target_freq}MHz 建组失败，回退自动选频: {e:#}"
+                    );
+                    match mta_rs_io::p2p_helper::create_group(
+                        &ifname,
+                        &stored.id,
+                        &stored.ssid,
+                        &stored.psk,
+                        *band,
+                        0,
+                    )
+                    .await
+                    {
+                        Ok(g) => {
+                            result = Some(Ok(g));
+                            break;
+                        }
+                        Err(e2) => {
+                            if *band == 5 && bands.len() > 1 {
+                                warn!("[SEND-SVC] helper 5GHz 建组失败，回退 2.4GHz: {e2:#}");
+                            } else {
+                                result = Some(Err(e2));
+                            }
+                        }
+                    }
+                } else if *band == 5 && bands.len() > 1 {
+                    warn!("[SEND-SVC] helper 5GHz 建组失败，回退 2.4GHz: {e:#}");
+                } else {
+                    result = Some(Err(e));
                 }
             }
         }
-    };
+    }
+    let group = result
+        .unwrap_or_else(|| Err(anyhow!("helper 未尝试任何频段")))
+        .context("启动 Wi-Fi Direct GO 失败（root helper）")?;
+    info!(
+        "[SEND-SVC] P2P GO 由 root helper 建立: ssid={} bssid={} freq={}MHz (target_freq={}MHz)",
+        group.ssid, group.mac, group.freq, target_freq
+    );
     // P2P 组创建会动共享无线芯片，等蓝牙侧稳定后再连 BLE，
     // 否则常见 "target object was either not present or removed"。
     tokio::select! {
@@ -292,7 +334,7 @@ async fn run_inner(job: SendJob, events: Sender<Event>, control: &SendControl) -
         _ = tokio::time::sleep(Duration::from_secs(3)) => {}
     }
     let group_ifname = group.ifname.clone();
-    control.set_group(&group_ifname, via_helper);
+    control.set_group(&group_ifname);
     let group_ip = group.ip.clone();
     let group_ssid = group.ssid.clone();
     let group_psk = group.psk.clone();
@@ -572,14 +614,10 @@ async fn go_station_count() -> usize {
     count
 }
 
-/// 结束会话：helper 建的组交给 helper 拆，本地建的组本地拆。
-async fn cleanup_group(ifname: &str, via_helper: bool) {
-    if via_helper {
-        if let Err(e) = mta_rs_io::p2p_helper::destroy_group().await {
-            warn!("[SEND-SVC] helper DestroyGroup 失败: {e:#}");
-        }
-    } else {
-        p2p_go::stop_group(ifname).await;
+/// 结束会话：P2P 组交由 root helper 拆除。
+async fn cleanup_group(_ifname: &str) {
+    if let Err(e) = mta_rs_io::p2p_helper::destroy_group().await {
+        warn!("[SEND-SVC] helper DestroyGroup 失败: {e:#}");
     }
 }
 

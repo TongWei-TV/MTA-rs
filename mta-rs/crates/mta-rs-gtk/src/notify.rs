@@ -145,6 +145,7 @@ pub fn saved(app: &adw::Application, task_id: &str, files: &[std::path::PathBuf]
         dir.display()
     );
     n.set_body(Some(&body));
+    n.set_priority(gio::NotificationPriority::High);
     n.set_icon(&themed("emblem-ok-symbolic"));
     n.add_button_with_target_value("打开目录", "app.open-folder", None);
     n.set_default_action_and_target_value("app.open-folder", None);
@@ -355,7 +356,7 @@ pub fn send_progress(app: &adw::Application, device: &str, pct: u8, done: u64, t
 pub fn send_completed(app: &adw::Application, device: &str) {
     let n = gio::Notification::new("发送完成");
     n.set_body(Some(&format!("{device} 已确认接收全部文件")));
-    n.set_priority(gio::NotificationPriority::Urgent);
+    n.set_priority(gio::NotificationPriority::High);
     n.set_icon(&themed(APP_ID));
     app.send_notification(Some(send_id()), &n);
 }

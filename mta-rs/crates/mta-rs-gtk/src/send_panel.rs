@@ -104,6 +104,8 @@ pub struct SendIntent {
     pub sender_name: String,
     /// 设置里是否允许接收端未接入时自动重发凭据。
     pub auto_resend_credentials: bool,
+    /// GO 建组选频策略："peer_wifi" / "auto"。
+    pub go_freq_policy: String,
     /// 本面板的取消标志：服务端在传输中检查它并先发 status 再断网。
     pub cancel: Arc<AtomicBool>,
 }
@@ -153,15 +155,15 @@ struct PanelState {
     send_status_label: gtk::Label,
     /// 当前发送任务所在行的进度控件（按设备地址索引）。
     rows: Rc<RefCell<HashMap<String, RowProgress>>>,
-    /// 设备列表行的弱引用（按地址索引）：发送中只更新行内容，不重建列表。
+    /// 设备列表行的弱引用（按设备名索引）：发送中只更新行内容，不重建列表。
     list_rows: Rc<RefCell<HashMap<String, glib::WeakRef<adw::ActionRow>>>>,
-    /// 每行「下一步」箭头的强引用（按地址索引）：ActionRow 的 suffix 不在
+    /// 每行「下一步」箭头的强引用（按设备名索引）：ActionRow 的 suffix 不在
     /// last_child() 上，必须显式保存才能在发送时移除、终态时恢复，避免反复 add 堆积。
     arrows: Rc<RefCell<HashMap<String, gtk::Image>>>,
-    /// 每行固定宽度的后缀容器（按地址索引）：所有状态共用一个 Box，
+    /// 每行固定宽度的后缀容器（按设备名索引）：所有状态共用一个 Box，
     /// 内部切换箭头/状态+环，容器本身始终是行的唯一 suffix。
     suffix_boxes: Rc<RefCell<HashMap<String, RowSuffix>>>,
-    /// 当前正在发送的设备地址；状态文本只更新这一行。
+    /// 当前正在发送的设备行键（设备名称）；状态文本只更新这一行。
     active_addr: Rc<RefCell<Option<String>>>,
     /// 结果状态（✓/✗）后停止更新进度，但保留行内显示。
     finished: Rc<Cell<bool>>,
@@ -175,7 +177,7 @@ struct PanelState {
     /// 关闭面板回调（转 lib.rs：移除缓存实例）。
     on_close: Rc<RefCell<Option<Box<dyn Fn()>>>>,
     /// 取消发送回调（转 lib.rs：调用 SendControl::send_cancel）。
-    on_cancel: Rc<RefCell<Option<Box<dyn Fn()>>>>,
+    on_cancel: Rc<RefCell<Option<Box<dyn Fn() -> bool>>>>,
     /// 刷新回调（转 lib.rs：把在途任务状态转入通知）。
     on_refresh: Rc<RefCell<Option<Box<dyn Fn()>>>>,
 }
@@ -194,30 +196,40 @@ pub fn present(ui: &Rc<Ui>, files: Vec<PathBuf>) {
         panel.apply_gate();
         return;
     }
-    let panel = SendPanel::new(
+    let panel = Rc::new(SendPanel::new(
         &ui.app,
         files,
         mta_rs_core::truncate_device_name(&ui.device_display_name()),
-    );
+    ));
     {
         let tx = ui.send_tx.clone();
         let sender_name = ui.device_display_name();
         let config = ui.config.clone();
         panel.set_device_selected_callback(Rc::new(move |device, files, cancel| {
-            let auto_resend_credentials = config.borrow().auto_resend_credentials;
+            let cfg = config.borrow();
+            let auto_resend_credentials = cfg.auto_resend_credentials;
+            let go_freq_policy = cfg.go_freq_policy.clone();
+            drop(cfg);
             let _ = tx.try_send(SendIntent {
                 device: device.clone(),
                 files: files.to_vec(),
                 sender_name: sender_name.clone(),
                 auto_resend_credentials,
+                go_freq_policy,
                 cancel,
             });
         }));
     }
     {
-        // 取消发送：走后端 SendControl::send_cancel（独立线程跑 async）。
+        // 取消发送：先由面板确认确有在途任务，再走后端 SendControl::send_cancel。
         let ui = Rc::clone(ui);
-        panel.set_cancel_callback(Box::new(move || ui.cancel_current_send()));
+        let panel_for_cancel = Rc::clone(&panel);
+        panel.set_cancel_callback(Box::new(move || {
+            if !panel_for_cancel.cancel_if_active() {
+                return false;
+            }
+            ui.cancel_current_send()
+        }));
     }
     {
         // 刷新：有在途任务时把状态转入通知（任务本身继续跑）。
@@ -465,9 +477,26 @@ impl SendPanel {
         *self.state.on_close.borrow_mut() = Some(cb);
     }
 
-    /// 取消发送回调：调用 SendControl::send_cancel。
-    pub fn set_cancel_callback(&self, cb: Box<dyn Fn()>) {
+    /// 取消发送回调：调用 SendControl::send_cancel，返回是否确有在途任务。
+    pub fn set_cancel_callback(&self, cb: Box<dyn Fn() -> bool>) {
         *self.state.on_cancel.borrow_mut() = Some(cb);
+    }
+
+    /// 用户取消前先确认确有在途任务；无任务时直接复位「正在取消」文案，
+    /// 避免后端 send_control 已清空后 UI 永远停在取消中。
+    pub fn cancel_if_active(&self) -> bool {
+        if !self.state.busy() || self.state.finished.get() || !self.state.flag_cancel() {
+            return false;
+        }
+        if let Some(addr) = self.state.active_addr.borrow().clone() {
+            if let Some(row) = self.state.rows.borrow().get(&addr) {
+                row.cancel_btn.set_visible(false);
+                row.status.set_label("正在取消…");
+            }
+        }
+        self.state.send_status_label.set_label("正在取消发送…");
+        tracing::info!("[SEND-PANEL] 用户取消发送（send_cancel）");
+        true
     }
 
     /// 刷新回调：把在途任务状态转入通知（面板列表清空重扫时调用）。
@@ -527,6 +556,19 @@ impl SendPanel {
 }
 
 impl PanelState {
+    /// 取消操作未执行（已无在途任务）：把「正在取消…」文案恢复到终态。
+    fn clear_cancel_pending(&self) {
+        self.send_status_label
+            .set_label("发送已结束，请重新选择设备");
+        if let Some(addr) = self.active_addr.borrow().clone() {
+            if let Some(row) = self.rows.borrow().get(&addr) {
+                if row.cancel_btn.parent().is_none() {
+                    row.status.set_label("取消发送");
+                }
+            }
+        }
+    }
+
     /// 是否处于一次发送任务的生命周期内（从选中设备到点「刷新」重置）。
     /// 期间列表走增量更新（只追加新行、不移除消失行），避免销毁行内进度控件。
     fn busy(&self) -> bool {
@@ -633,24 +675,18 @@ impl PanelState {
         self.file_meta_label.set_label(&meta);
     }
 
-    /// 用户点行内「取消发送」：走 SendControl::send_cancel（先发 status 再断网）。
+    /// 用户点行内「取消发送」：先由回调确认确有在途任务，再改 UI 文案。
     fn cancel_send(&self) {
-        if !self.busy() || self.finished.get() {
-            return;
-        }
         // 用 if-let 形态：RefCell 借用guard 活到块末，回调引用在块内有效。
-        // 不能写成 let-else + clone()：Box<dyn Fn()> 无法 Clone，clone 出的是
+        // 不能写成 let-else + clone()：Box<dyn Fn() -> bool> 无法 Clone，clone 出的是
         // 借用的引用，guard 在 let 语句末 drop 后会悬空。
-        if let Some(cb) = self.on_cancel.borrow().as_ref() {
-            if let Some(addr) = self.active_addr.borrow().clone() {
-                if let Some(row) = self.rows.borrow().get(&addr) {
-                    row.cancel_btn.set_visible(false);
-                    row.status.set_label("正在取消…");
-                }
-            }
-            self.send_status_label.set_label("正在取消发送…");
-            tracing::info!("[SEND-PANEL] 用户取消发送（send_cancel）");
-            cb();
+        let accepted = {
+            let borrow = self.on_cancel.borrow();
+            let Some(cb) = borrow.as_ref() else { return };
+            cb()
+        };
+        if !accepted {
+            self.clear_cancel_pending();
         }
     }
 
@@ -720,16 +756,17 @@ impl PanelState {
 
         if self.busy() {
             // 发送中：不整体重建列表（否则行内进度控件会被销毁），改为增量同步：
-            // 已有行只更新副标题，新发现设备追加行；消失设备不移除（与发现阶段一致）。
+            // 按设备名对账（与扫描侧 scan.rs 的去重键一致），同名只更新副标题，
+            // 不新增行；新名称才追加行；消失设备不移除（与发现阶段一致）。
             let mut current: HashMap<String, glib::WeakRef<adw::ActionRow>> =
                 self.list_rows.borrow().clone();
             for d in found {
-                if let Some(row) = current.get(&d.address).and_then(|w| w.upgrade()) {
+                if let Some(row) = current.get(&d.name).and_then(|w| w.upgrade()) {
                     row.set_subtitle(&device_detail(d));
                 } else {
                     self.add_device_row(d);
-                    if let Some(weak) = self.list_rows.borrow().get(&d.address).cloned() {
-                        current.insert(d.address.clone(), weak);
+                    if let Some(weak) = self.list_rows.borrow().get(&d.name).cloned() {
+                        current.insert(d.name.clone(), weak);
                     }
                 }
             }
@@ -757,6 +794,8 @@ impl PanelState {
     }
 
     /// 构造一行设备并注册到列表与各索引 map（非发送中整体重建、发送中增量追加共用）。
+    /// 两处均以设备名为键：与扫描侧去重一致，选中发送期间同名设备换 MAC 也只更新
+    /// 这一行，行内进度/取消按钮等控件不销毁。
     fn add_device_row(&self, d: &FoundDevice) {
         let row = adw::ActionRow::new();
         // 设备信息三行：设备名称（title）、MAC 地址、厂商 + 信号。
@@ -792,13 +831,18 @@ impl PanelState {
         row.set_activatable(true);
 
         let s = self.clone();
-        let device = d.clone();
-        row.connect_activated(move |_| s.select_device(&device));
+        let name = d.name.clone();
+        row.connect_activated(move |_| {
+            let device = s.devices.borrow().iter().find(|x| x.name == name).cloned();
+            if let Some(device) = device {
+                s.select_device(&device);
+            }
+        });
         self.list.add(&row);
-        self.list_rows_insert(&d.address, row.downgrade());
-        self.arrows.borrow_mut().insert(d.address.clone(), arrow);
+        self.list_rows_insert(&d.name, row.downgrade());
+        self.arrows.borrow_mut().insert(d.name.clone(), arrow);
         self.suffix_boxes.borrow_mut().insert(
-            d.address.clone(),
+            d.name.clone(),
             RowSuffix { status_slot, icon_slot },
         );
     }
@@ -943,8 +987,8 @@ impl PanelState {
                 ring.queue_draw();
             });
         }
-        // 点取消时走 cancel_send：本地立即显示「正在取消发送…」（后端无此事件），
-        // 再经 on_cancel 回调调 SendControl::send_cancel。
+        // 点取消时走 cancel_send：先由 on_cancel 确认在途任务并调
+        // SendControl::send_cancel，确认成功后再显示「正在取消发送…」。
         let s = self.clone();
         cancel_btn.connect_clicked(move |_| s.cancel_send());
         let overlay = gtk::Overlay::new();
@@ -1007,13 +1051,13 @@ impl PanelState {
             // 上一次任务已结束：允许直接开始下一次，旧行内进度控件会在
             // install_row_progress 中被新控件替换。
         }
-        // 发送期间设备列表继续刷新：update_list 会保留行内进度控件，
-        // 只更新 RSSI 副标题。
+        // 发送期间设备列表继续刷新：update_list 按名称对账，行内进度控件
+        // 不会被销毁，只更新副标题。
         self.finished.set(false);
-        *self.active_addr.borrow_mut() = Some(device.address.clone());
+        *self.active_addr.borrow_mut() = Some(device.name.clone());
         let preparing = format!("已选择 {}，正在准备发送…", device.name);
         self.send_status_label.set_label(&preparing);
-        self.install_row_progress(&device.address);
+        self.install_row_progress(&device.name);
 
         // 每次选择设备生成独立的取消标志；关闭面板/点取消发送都会置位。
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1030,13 +1074,13 @@ impl PanelState {
         );
     }
 
-    // --- 行控件索引：gtk4 ListBox 行是 GObject，用 address 做键保存弱引用 ---
-    fn list_rows_insert(&self, address: &str, row: gtk::glib::WeakRef<adw::ActionRow>) {
-        self.list_rows.borrow_mut().insert(address.to_string(), row);
+    // --- 行控件索引：gtk4 ListBox 行是 GObject，用设备名做键保存弱引用 ---
+    fn list_rows_insert(&self, name: &str, row: gtk::glib::WeakRef<adw::ActionRow>) {
+        self.list_rows.borrow_mut().insert(name.to_string(), row);
     }
 
-    fn list_rows_get(&self, address: &str) -> Option<adw::ActionRow> {
-        self.list_rows.borrow().get(address).and_then(|w| w.upgrade())
+    fn list_rows_get(&self, name: &str) -> Option<adw::ActionRow> {
+        self.list_rows.borrow().get(name).and_then(|w| w.upgrade())
     }
 }
 

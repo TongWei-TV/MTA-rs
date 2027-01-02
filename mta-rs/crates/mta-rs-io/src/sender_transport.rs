@@ -302,34 +302,57 @@ fn ws_accept(key: &str) -> String {
     base64::Engine::encode(&base64::engine::general_purpose::STANDARD, h.finalize())
 }
 
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 与小米互传发送端对齐：`ChunkedStream` 的 chunk 帧大小 =
+/// clamp(wmem_max, 1MB, 5MB) / 8，即 128KB ~ 640KB。
+/// 读不到 / 解析失败时回退到下限 128KB。
+fn download_chunk_size() -> (usize, Option<u64>) {
+    const MIN_WMEM: u64 = 1024 * 1024;
+    const MAX_WMEM: u64 = 5 * 1024 * 1024;
+    let wmem = std::fs::read_to_string("/proc/sys/net/core/wmem_max")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let clamped = wmem.unwrap_or(MIN_WMEM).clamp(MIN_WMEM, MAX_WMEM);
+    ((clamped / 8) as usize, wmem)
+}
+
 async fn serve_download(
     stream: &mut TlsStream,
     zip_data: &[u8],
     events: &async_channel::Sender<SenderEvent>,
     cancel: &Arc<std::sync::atomic::AtomicBool>,
+    last_activity: &Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<()> {
     let total = zip_data.len();
-    // 与真机发送端一致：chunked + application/octet-stream。
-    // 接收端接收端按这个格式解析下载体，Content-Length + application/zip 会被判失败。
+    // 与真机发送端一致：只设 chunked + content-type，不发 Content-Length / Connection: close。
+    // 真机写完 LastHttpContent 后不主动关连接，由接收端 OkHttp 空闲 10s 后关闭；
+    // 若这里提前 close，对端解码/收尾时可能还没读完最后一段数据就遇到 Socket closed/timeout。
     let header =
         "HTTP/1.1 200 OK\r\n\
-         content-length: 0\r\n\
          transfer-encoding: chunked\r\n\
-         content-type: application/octet-stream\r\n\
-         connection: close\r\n\r\n";
+         content-type: application/octet-stream\r\n\r\n";
     // ===== [CAP] 采集点：本机发出的 HTTP 下载响应头 + ZIP 字节 =====
     info!("[CAP][SEND-HTTP-HEAD] 本机发出下载响应头:\n{}", header);
     info!("[CAP][SEND-ZIP] 打包 ZIP 共 {} 字节，前 512 字节 hexdump:\n{}", total, hexdump(&zip_data[..total.min(512)], 32));
     stream.write_all(header.as_bytes()).await?;
+    last_activity.store(now_millis(), Ordering::SeqCst);
     let mut sent = 0usize;
-    // 按 TLS 单条记录明文上限 16384B 对齐帧长：帧 = chunk 头 + 正文 + CRLF 正好 16384B，
-    // 每帧只生成 1 条 TLS 记录（无碎片尾记录）。对应总记录数 ~19,351，比 64KB 帧的 ~24,180
-    // 少 20%；同时一次 write_all 写一个完整帧，避免每 8192B 三次 TLS 写。
-    // 手机端 chunked 解码不依赖固定 8192B 帧长，任意合法 chunk 尺寸均可。
-    const BODY_CHUNK: usize = 16376;
-    let mut frame = Vec::with_capacity(BODY_CHUNK + 32);
+    // 与真机 ChunkedStream 对齐：chunk 正文大小 = clamp(wmem_max, 1MB, 5MB) / 8
+    // （128KB ~ 640KB）；HTTP chunk 帧不再凑 16KB TLS 记录，TLS 层自行分片。
+    let (body_chunk, wmem) = download_chunk_size();
+    info!(
+        "[SEND] HTTP chunked 分帧: wmem_max={:?} → body_chunk={} 字节",
+        wmem, body_chunk
+    );
+    let mut frame = Vec::with_capacity(body_chunk + 32);
     let mut last_report = std::time::Instant::now();
-    for chunk in zip_data.chunks(BODY_CHUNK) {
+    for chunk in zip_data.chunks(body_chunk) {
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             info!("[SEND] 下载发送被取消，已发送 {}/{} 字节", sent, total);
             return Ok(());
@@ -340,6 +363,7 @@ async fn serve_download(
         frame.extend_from_slice(chunk);
         frame.extend_from_slice(b"\r\n");
         stream.write_all(&frame).await?;
+        last_activity.store(now_millis(), Ordering::SeqCst);
         sent += chunk.len();
         let _ = events.try_send(SenderEvent::Progress {
             transferred: sent as u64,
@@ -352,9 +376,10 @@ async fn serve_download(
     }
     stream.write_all(b"0\r\n\r\n").await?;
     stream.flush().await?;
-    // 显式关闭 TLS 连接，让对端立即看到 EOF；只 drop 不保证发出 close_notify。
-    let _ = stream.shutdown().await;
-    info!("[SEND] ZIP 下载完成，chunked 已发送 {} 字节", total);
+    last_activity.store(now_millis(), Ordering::SeqCst);
+    // 与真机一致：写完 LastHttpContent 后不主动 shutdown，HTTP 连接留给接收端
+    // 在读完并发出 status 后按空闲策略关闭；WSS 是独立连接，不依赖此连接。
+    info!("[SEND] ZIP 下载完成，chunked 已发送 {} 字节（等待接收端 status）", total);
     Ok(())
 }
 
@@ -464,14 +489,21 @@ pub async fn run_session_with_cleanup(
     let _ = events.try_send(SenderEvent::Started { port });
     // WS 任务通过这个通道回报最终结果；监听循环据此结束，而不是傻等首连接上限。
     let (done_tx, done_rx) = async_channel::bounded::<SessionOutcome>(4);
-    // 下载任务完成信号：接收端可能收完文件但不回 status，不能死等 status。
+    // 下载任务完成信号：HTTP 写完即开启 10s status 等待窗口。
     let (dl_tx, dl_rx) = async_channel::bounded::<()>(1);
+    // 传输阶段静默检测：真机在“开始拉文件→收到 status”期间没有计时器，
+    // 这里在 HTTP 写出进展之外补一个 60s 无进展看门狗，防止对端假死永久挂起。
+    const SILENT_TIMEOUT_MS: u64 = 60_000;
+    // 下载写完后等待接收端 status type=1 的上限。
+    const STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(now_millis()));
     let ws_active = Arc::new(AtomicBool::new(false));
     // 等待首连接的超时：一旦 WS 建立，后续由 handle_ws 自己管理超时和取消。
     let accept_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     // 接收端是否已发起 GET /download（下载真正开始）：handle_ws 据此判定 30s 超时。
     let download_started = Arc::new(AtomicBool::new(false));
-    let mut download_done_at: Option<tokio::time::Instant> = None;
+    let mut status_deadline: Option<tokio::time::Instant> = None;
+    let mut ws_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let final_outcome: Option<SessionOutcome>;
 
     loop {
@@ -481,12 +513,21 @@ pub async fn run_session_with_cleanup(
             final_outcome = Some(SessionOutcome::Cancelled);
             break;
         }
-        // 下载完成但接收端没回 status：给 500ms 宽限，之后按成功收尾。
-        if let Some(at) = download_done_at {
-            if at.elapsed() >= std::time::Duration::from_millis(500) {
-                final_outcome = Some(SessionOutcome::Completed);
+        if let Some(deadline) = status_deadline {
+            if tokio::time::Instant::now() >= deadline {
+                final_outcome = Some(SessionOutcome::Failed(
+                    "等待接收端接收完成确认超时（10s 内未收到 status type=1）".into(),
+                ));
                 break;
             }
+        }
+        if download_started.load(Ordering::SeqCst)
+            && now_millis().saturating_sub(last_activity.load(Ordering::SeqCst)) >= SILENT_TIMEOUT_MS
+        {
+            final_outcome = Some(SessionOutcome::Failed(
+                "传输静默超时：连续 60s 无 HTTP 写出进展且未收到接收端 status".into(),
+            ));
+            break;
         }
         if tokio::time::Instant::now() >= accept_deadline
             && !ws_active.load(std::sync::atomic::Ordering::SeqCst)
@@ -508,8 +549,8 @@ pub async fn run_session_with_cleanup(
                 break;
             }
             _ = dl_rx.recv() => {
-                download_done_at = Some(tokio::time::Instant::now());
-                info!("[SEND] 下载完成，等待接收端 status（最多 500ms）");
+                status_deadline = Some(tokio::time::Instant::now() + STATUS_TIMEOUT);
+                info!("[SEND] 下载已写完，等待接收端通过 WSS 回复 status（最多 10s）");
             }
             accepted = listener.accept() => {
                 let (tcp, peer) = match accepted {
@@ -528,11 +569,13 @@ pub async fn run_session_with_cleanup(
                 let config = config.clone();
                 let done_tx = done_tx.clone();
                 let dl_tx = dl_tx.clone();
+                let download_activity = last_activity.clone();
+                let ws_activity = last_activity.clone();
                 let ws_active = ws_active.clone();
                 let ws_connected = ws_connected.clone();
                 let ws_cleanup = ws_cleanup.clone();
                 let download_started = download_started.clone();
-                tokio::spawn(async move {
+                ws_tasks.push(tokio::spawn(async move {
                     let mut stream = match acceptor.accept(tcp).await {
                         Ok(s) => s,
                         Err(e) => {
@@ -553,6 +596,7 @@ pub async fn run_session_with_cleanup(
                     info!("[SEND] HTTP {first_line}");
                     if first_line.starts_with("GET /websocket") {
                         ws_active.store(true, std::sync::atomic::Ordering::SeqCst);
+                        ws_activity.store(now_millis(), Ordering::SeqCst);
                         if let Some(tx) = &ws_connected {
                             if !*tx.borrow() {
                                 let _ = tx.send(true);
@@ -565,6 +609,7 @@ pub async fn run_session_with_cleanup(
                             &events,
                             ws_cleanup,
                             download_started,
+                            &ws_activity,
                         )
                         .await
                         {
@@ -579,16 +624,27 @@ pub async fn run_session_with_cleanup(
                     } else if first_line.contains("/download") {
                         download_started.store(true, std::sync::atomic::Ordering::SeqCst);
                         info!("[SEND] 接收端已发起下载（GET /download），30s 超时解除");
-                        if let Err(e) = serve_download(&mut stream, &zip_data, &events, &config.cancel).await {
+                        if let Err(e) = serve_download(
+                            &mut stream,
+                            &zip_data,
+                            &events,
+                            &config.cancel,
+                            &download_activity,
+                        )
+                        .await
+                        {
                             warn!("[SEND] 下载失败: {e:#}");
+                            let _ = done_tx.send(SessionOutcome::Failed(format!("下载失败: {e:#}"))).await;
                         } else {
+                            // HTTP 写完不代表接收完成，只开启 status 等待窗口；
+                            // 不主动 shutdown，连接留给接收端按空闲策略关闭。
                             let _ = dl_tx.try_send(());
                         }
                     } else {
                         let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
                         let _ = stream.write_all(resp.as_bytes()).await;
                     }
-                });
+                }));
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
                 // 轮询取消标志（AtomicBool 不能直接 select）。
@@ -596,6 +652,10 @@ pub async fn run_session_with_cleanup(
         }
     }
 
+    // 主循环已得出终态：中止所有残留的 WS 任务，避免终态后继续发送业务帧。
+    for task in ws_tasks {
+        task.abort();
+    }
     if let Some(outcome) = final_outcome {
         emit_outcome(&events, outcome);
     }
@@ -619,8 +679,9 @@ async fn handle_ws(
     request: &str,
     config: &SenderConfig,
     events: &async_channel::Sender<SenderEvent>,
-    mut cleanup_rx: Option<WsCleanupReceiver>,
+    cleanup_rx: Option<WsCleanupReceiver>,
     download_started: Arc<AtomicBool>,
+    last_activity: &Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<SessionOutcome> {
     ws_handshake(stream, request).await?;
     let _cleanup_active = cleanup_rx.as_ref().map(|c| c.activate());
@@ -683,8 +744,11 @@ async fn handle_ws(
                             return Ok(SessionOutcome::Cancelled);
                         }
                         Err(_) => {
-                            cleanup_rx = None;
-                            continue;
+                            // 通道关闭 = 发送服务已经收尾，直接断开连接退出；
+                            // 不能把 cleanup_rx 置 None 后 continue，否则会落回
+                            // 「无清理通道 + cancel 开关」的遗留分支，发出假的 user refuse。
+                            let _ = stream.shutdown().await;
+                            return Ok(SessionOutcome::Cancelled);
                         }
                     }
                 }
@@ -712,7 +776,9 @@ async fn handle_ws(
         info!("[CAP][SEND-WS-FRAME] recv: opcode=0x{opcode:02x} fin={fin} len={} HEX={}", payload.len(), hex(&payload));
         let text = String::from_utf8_lossy(&payload).to_string();
         info!("[CAP][SEND-WS-MSG] 接收端发来文本: {text}");
-        if let Some(m) = mta_rs_core::parse_msg(&text) {
+        last_activity.store(now_millis(), Ordering::SeqCst);
+        let parsed = mta_rs_core::parse_msg(&text);
+        if let Some(m) = &parsed {
             info!("[CAP][SEND-WS-MSG] 解析: kind={} id={} name={}", m.kind, m.id, m.name);
         }
         info!("[SEND] << {text}");
@@ -750,6 +816,7 @@ async fn handle_ws(
                 info!("[CAP][SEND-WS-MSG] 本机发出 sendRequest: {raw}");
                 info!("[CAP][SEND-WS-MSG] HEX={}", hex(raw.as_bytes()));
                 write_text(stream, &raw).await?;
+                last_activity.store(now_millis(), Ordering::SeqCst);
                 task_id = Some(config.task_id.clone());
                 request_sent_at = Some(tokio::time::Instant::now());
                 let _ = events.try_send(SenderEvent::RequestSent);
@@ -760,9 +827,17 @@ async fn handle_ws(
             Step::AckUnknown { id, name } => {
                 let ack = protocol.ack_for(id, &name);
                 write_text(stream, &ack).await?;
+                last_activity.store(now_millis(), Ordering::SeqCst);
             }
             Step::Done { state, reason } => {
-                let _ = stream.shutdown().await;
+                // 与真机一致：无论成败，都按对端 status 帧序号回 ack:<seq>:status。
+                let ack = protocol.ack_for(parsed.as_ref().map(|m| m.id).unwrap_or(0), "status");
+                if let Err(e) = write_text(stream, &ack).await {
+                    warn!("[SEND] 回写 status ACK 失败: {e:#}");
+                } else {
+                    info!("[CAP][SEND-WS-MSG] 本机回写 status ACK: {ack}");
+                }
+                last_activity.store(now_millis(), Ordering::SeqCst);
                 return Ok(match state {
                     State::Completed => SessionOutcome::Completed,
                     State::Rejected => SessionOutcome::Rejected(reason),

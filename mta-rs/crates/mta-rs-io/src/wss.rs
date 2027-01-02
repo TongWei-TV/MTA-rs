@@ -227,11 +227,11 @@ async fn http_get(
     expected_total: u64,
     mut on_progress: impl FnMut(u64, u64),
     should_cancel: impl Fn() -> bool,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, TlsStream)> {
     let mut s = tls_connect(host, port).await?;
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
-    );
+    // 与小米真机一致：不请求 Connection: close，读完 body 后保留 HTTP 连接，
+    // 等 status 发出后再由本端关闭（WSS 是另一条连接）。
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
     info!("[HTTP] GET {path} -> {host}:{port}");
     s.write_all(req.as_bytes()).await?;
     s.flush().await?;
@@ -317,7 +317,7 @@ async fn http_get(
             "[CAP][HTTP-BODY] 前 512 字节 hexdump:\n{}",
             hexdump(&raw_prefix, 32)
         );
-        return Ok(body);
+        return Ok((body, s));
     }
 
     // 非 chunked：读满 content-length（魅族带 content-length + connection: close）。
@@ -351,7 +351,7 @@ async fn http_get(
         "[CAP][HTTP-BODY] 前 512 字节 hexdump:\n{}",
         hexdump(&body[..body.len().min(512)], 32)
     );
-    Ok(body)
+    Ok((body, s))
 }
 
 /// HTTP chunked 增量解码器：跨 `push` 保留未完成的 chunk 头/数据/尾 CRLF，
@@ -794,8 +794,10 @@ pub async fn run_session(
                         let cancel = || ctl_dl.is_cancelled();
                         let mut saved_files: Vec<std::path::PathBuf> = Vec::new();
                         let mut dl_error: Option<String> = None;
+                        let mut http_conn: Option<TlsStream> = None;
                         match http_get(&host_owned, port, &path, total_size, &mut on_progress, cancel).await {
-                            Ok(data) => {
+                            Ok((data, s)) => {
+                                http_conn = Some(s);
                                 match save_and_unzip(&data, &task_id_owned, &out_dir_owned, &expected_owned) {
                                     Ok(files) => saved_files = files,
                                     Err(e) => {
@@ -809,17 +811,17 @@ pub async fn run_session(
                                 dl_error = Some(format!("下载失败: {e}"));
                             }
                         }
-                        (saved_files, dl_error, cancel())
+                        (saved_files, dl_error, cancel(), http_conn)
                     });
 
                     // 下载期间并发监听 WSS：收到 status 立即取消下载并上报对应事件。
-                    let mut dl_out: Option<(Vec<std::path::PathBuf>, Option<String>, bool)> = None;
+                    let mut dl_out: Option<(Vec<std::path::PathBuf>, Option<String>, bool, Option<TlsStream>)> = None;
                     let mut peer_status: Option<(u8, String, String)> = None;
                     while dl_out.is_none() && peer_status.is_none() {
                         tokio::select! {
                             done = &mut dl_task => {
                                 dl_out = Some(done.unwrap_or_else(|e| {
-                                    (Vec::new(), Some(format!("下载任务异常: {e}")), false)
+                                    (Vec::new(), Some(format!("下载任务异常: {e}")), false, None)
                                 }));
                             }
                             raw = tokio::time::timeout(Duration::from_millis(500), ws.recv_text()) => {
@@ -843,10 +845,10 @@ pub async fn run_session(
                                         }
                                     }
                                     Ok(Ok(None)) => {
-                                        dl_out = Some((Vec::new(), Some("WSS 连接关闭".into()), false));
+                                        dl_out = Some((Vec::new(), Some("WSS 连接关闭".into()), false, None));
                                     }
                                     Ok(Err(e)) => {
-                                        dl_out = Some((Vec::new(), Some(format!("WSS 错误: {e}")), false));
+                                        dl_out = Some((Vec::new(), Some(format!("WSS 错误: {e}")), false, None));
                                     }
                                     Err(_) => {} // 500ms 轮询超时，继续等下载
                                 }
@@ -873,8 +875,8 @@ pub async fn run_session(
                         break Ok(());
                     }
                     let dl_was_pending = dl_out.is_none();
-                    let (saved_files, dl_error, cancelled) = dl_out.unwrap_or_else(|| {
-                        (Vec::new(), Some("下载被取消".into()), ctl.is_cancelled())
+                    let (saved_files, dl_error, cancelled, mut http_conn) = dl_out.unwrap_or_else(|| {
+                        (Vec::new(), Some("下载被取消".into()), ctl.is_cancelled(), None)
                     });
                     if cancelled {
                         // 只有仍在运行的任务才能 abort/await；若它已在 select 里被
@@ -888,6 +890,7 @@ pub async fn run_session(
                         info!("[WSS] >> {st}");
                         ws.send_text(&st).await?;
                         ctl.emit(SessionEvent::CancelledByUser { task_id: task_id.clone() });
+                        http_conn.take();
                         tokio::time::sleep(Duration::from_millis(1500)).await;
                         break Ok(());
                     }
@@ -905,10 +908,11 @@ pub async fn run_session(
                     info!(
                         "[CAP][CHECK] 收齐校验: 文件 {received_count}/{expected_count}（fileCount），字节 {received_bytes}/{total_size}（totalSize）"
                     );
+                    let status_frame_id = next_frame_id();
                     if dl_error.is_none() && received_count == expected_count && bytes_ok {
                         info!("[OK] 已保存 {} 个文件（{} 字节）", received_count, received_bytes);
                         ctl.emit(SessionEvent::Saved { task_id: task_id.clone(), files: saved_files });
-                        let st = status_msg(next_frame_id(), &task_id);
+                        let st = status_msg(status_frame_id, &task_id);
                         info!("[WSS] >> {st}");
                         ws.send_text(&st).await?;
                     } else {
@@ -927,11 +931,35 @@ pub async fn run_session(
                             received: Some(received_count),
                             expected: expected_count,
                         });
-                        let st = status_msg_incomplete(next_frame_id(), &task_id);
+                        let st = status_msg_incomplete(status_frame_id, &task_id);
                         info!("[WSS] >> {st}");
                         ws.send_text(&st).await?;
                     }
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    // 等 500ms 接收端 status 的 ACK，再关 HTTP/WSS（超时不判失败）。
+                    let expected_ack = ack(status_frame_id, "status", None);
+                    match tokio::time::timeout(Duration::from_millis(500), ws.recv_text()).await {
+                        Ok(Ok(Some(raw))) => {
+                            info!("[CAP][WSS-MSG] 收到文本: {raw}");
+                            info!("[CAP][WSS-MSG] 原始 UTF-8 HEX = {}", hex(raw.as_bytes()));
+                            if raw == expected_ack {
+                                info!("[WSS] 收到 status ACK: {raw}");
+                            } else if let Some(m) = parse_msg(&raw) {
+                                info!("[CAP][WSS-MSG] 解析: kind={} id={} name={}", m.kind, m.id, m.name);
+                                if m.kind == "ack" && m.id == status_frame_id && m.name == "status" {
+                                    info!("[WSS] 收到 status ACK: {raw}");
+                                } else {
+                                    info!("[WSS] 等待 status ACK 时收到其他帧: {raw}");
+                                }
+                            } else {
+                                info!("[WSS] 等待 status ACK 时收到非协议帧: {raw}");
+                            }
+                        }
+                        Ok(Ok(None)) => info!("[WSS] 等待 status ACK 时连接关闭"),
+                        Ok(Err(e)) => warn!("[WSS] 等待 status ACK 失败: {e:#}"),
+                        Err(_) => info!("[WSS] 等待 status ACK 超时（500ms）"),
+                    }
+                    // status 已发出，现在才关闭 HTTP 连接（对齐小米真机的时序）。
+                    http_conn.take();
                     break Ok(());
                     } // end else-if !task_id.is_empty()
                 } // end "sendRequest" arm

@@ -172,8 +172,44 @@ pub async fn run(
     info!("[SVC] 广播构造：{}", profile.name());
 
     info!("[SVC] 注册 GATT…");
-    let (gatt, mut p2p_rx, peer_mac) =
-        register_gatt(&conn, &address, config.encrypt_receive).await?;
+    // 重启接收服务时，旧实例的 GATT application 可能还没完成注销；
+    // BlueZ 会在同一适配器上报 `AlreadyExists` / `No object received`，
+    // 短暂退避后重试，避免一次竞态直接让整个接收服务退出。
+    let (gatt, mut p2p_rx, peer_mac) = {
+        let mut last_err = None;
+        let mut registered = None;
+        for attempt in 1..=3 {
+            match register_gatt(&conn, &address, config.encrypt_receive).await {
+                Ok(v) => {
+                    registered = Some(v);
+                    break;
+                }
+                Err(e) => {
+                    warn!("[SVC] 第 {attempt}/3 次注册 GATT 失败: {e:#}");
+                    last_err = Some(e);
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(300 * attempt)) => {}
+                        _ = shutdown_rx.recv() => {
+                            info!("[SVC] 系统关机，停止 GATT 注册重试");
+                            return Ok(());
+                        }
+                        cmd = commands.recv() => {
+                            match cmd {
+                                Ok(Command::Shutdown { .. })
+                                | Ok(Command::ForceShutdown)
+                                | Err(_) => return Ok(()),
+                                Ok(_) => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match registered {
+            Some(v) => v,
+            None => return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("注册 GATT 失败"))),
+        }
+    };
     info!("[SVC] 注册广播…");
     // 广播注册失败常见于控制器广播状态卡死。不自动重启适配器
     // （会断开用户的耳机/键鼠），而是提示用户手动关开蓝牙，同时后台重试。

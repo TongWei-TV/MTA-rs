@@ -23,6 +23,10 @@ pub struct Config {
     pub device_name: String,
     /// 写入 P2pInfo 后若接收端未接入 GO，是否每 2 秒自动重写一次（最多 5 次）。
     pub auto_resend_credentials: bool,
+    /// P2P GO 选频策略："peer_wifi" 优先接收端 CHAR_STATUS 上报频率；
+    /// "auto" 沿用原 [5,2] 自动选频。
+    #[serde(default = "default_go_freq_policy")]
+    pub go_freq_policy: String,
     /// 发送时本机主广播 ServiceData 的品牌 ID（低字节）。
     pub adv_brand: u8,
     /// 后台日志级别。
@@ -75,6 +79,10 @@ impl fmt::Display for LogLevel {
     }
 }
 
+pub fn default_go_freq_policy() -> String {
+    "auto".to_string()
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -84,6 +92,7 @@ impl Default for Config {
             autostart: autostart_enabled(),
             device_name: String::new(),
             auto_resend_credentials: true,
+            go_freq_policy: default_go_freq_policy(),
             adv_brand: 0,
             log_level: LogLevel::Info,
             shutdown_timeout_secs: None,

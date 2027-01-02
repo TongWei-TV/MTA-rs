@@ -16,6 +16,7 @@
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
@@ -269,6 +270,22 @@ impl GattGuard {
                 info!("GATT application 已注销");
                 Ok(())
             }
+            // 旧版本误把 object path 当字符串（`s`）传，BlueZ 会报 UnknownMethod
+            // 并残留 GATT 注册；这里按正确类型（`o`）重试一次清理。
+            Err(e) if e.to_string().contains("UnknownMethod") => {
+                warn!("[GATT] UnregisterApplication 首次失败，重试一次: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let r: Result<(), zbus::Error> = proxy
+                    .call("UnregisterApplication", &(path(APP_PATH),))
+                    .await;
+                match r {
+                    Ok(()) => {
+                        info!("GATT application 已注销");
+                        Ok(())
+                    }
+                    Err(e) => Err(anyhow::anyhow!("UnregisterApplication 失败: {e}")),
+                }
+            }
             Err(e) => Err(anyhow::anyhow!("UnregisterApplication 失败: {e}")),
         }
     }
@@ -322,14 +339,17 @@ pub async fn register_gatt(
         .await
         .context("导出 CHAR_P2P 失败")?;
 
-    // 2. 注册到 BlueZ
+    // 2. 注册到 BlueZ。路径参数必须是 D-Bus object path（`o`），不能用字符串
+    //    （`s` 会报 UnknownMethod）；BlueZ 随后回调本连接的 GetManagedObjects
+    //    读取全部导出对象，返回空集合会报 `No object received`。
     let adapter = crate::bluez::adapter_path()?;
     let proxy = zbus::Proxy::new(conn, BLUEZ, adapter, GATT_MANAGER_IFACE)
         .await
         .context("创建 GattManager1 代理失败")?;
     let options: HashMap<String, OwnedValue> = HashMap::new();
+    let app = path(APP_PATH);
     let r: Result<(), zbus::Error> = proxy
-        .call("RegisterApplication", &(path(APP_PATH), options))
+        .call("RegisterApplication", &(app, options))
         .await;
     match r {
         Ok(()) => info!(
